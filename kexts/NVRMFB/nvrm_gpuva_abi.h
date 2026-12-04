@@ -29,6 +29,7 @@ struct NVRMDisplayPointers {
 #define NVRM_FLIP_FN  "nvFlipToSurface"
 #define NVRM_FLIP_L10R_FN "nvFlipToSurfaceL10r"
 #define NVRM_FLIP_FLAG_L10R 0x2u // Used only with the dedicated l10r request name.
+#define NVRM_FLIP_FLAG_HDR_BGRA 0x4u // Scan an 8-bit RGB surface on the active HDR head.
 
 struct NVRMFlipRequest {
     unsigned int version;

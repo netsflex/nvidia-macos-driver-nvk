@@ -25,13 +25,15 @@ methods = ''.join(method(signature) for signature in (
     'unsigned NVRMNVDAFramebuffer::addHdrRefreshModes(',
 )).replace('super::close()', 'consoleClose()')
 modeset = method('IOReturn NVRMNVDAFramebuffer::switchMode(')
-decision = re.search(r'    const bool want30 = .*?;\n    const bool tenBit = .*?;\n', modeset).group(0)
+decision = re.search(r'    const bool desktop10Bit = .*?;\n', modeset).group(0)
+decision += re.search(r'    const bool want30 = .*?;\n    const bool tenBit = .*?;\n', modeset, re.DOTALL).group(0)
+depth_policy = re.search(r'    bool desktopDepthIsTenBit\(.*?\n    }', fb, re.DOTALL).group(0)
 publish = re.search(r'    fScan30 = tenBit;\n    fScanWant30 = .*?;\n    fScanDemoted = .*?;\n', modeset).group(0)
 assert 'commit < (testOnly ? 1 : 2)' in modeset
 assert modeset.index('if (testOnly) {') < modeset.index('fHdrActive = hdr;')
 assert 'if (!waitForLatch && gFlipLatch == 2 && !surround)' in fb
 assert 'restorePromotion();' in method('IOReturn NVRMNVDAFramebuffer::newUserClient(')
-assert 'if (l10r ? !canFlipL10r() : (fScan30 || fScanWant30 || fScanConsole)) return false;' in method('bool NVRMNVDAFramebuffer::flipToMemory(')
+assert 'if (hdrBgra ? !canFlipHdrBgra() : l10r ? !canFlipL10r() : (fScan30 || fScanWant30 || fScanConsole)) {' in method('bool NVRMNVDAFramebuffer::flipToMemory(')
 
 fixture = r'''
 #include <cassert>
@@ -48,6 +50,7 @@ using UInt32 = uint32_t;
 using UInt64 = uint64_t;
 using NvU64 = uint64_t;
 using IODisplayModeID = int;
+using IOIndex = int;
 using IOReturn = int;
 enum { kIOReturnSuccess, kIOReturnNoMemory, kIOReturnNotReady, kIOReturnBadArgument,
        kIOReturnBusy, kIOReturnUnsupported };
@@ -120,7 +123,8 @@ struct FB {
     void *fKva = pixels;
     UInt64 fMemBytes = sizeof pixels, fScanoutGeneration = 1;
     bool fHdrEnabled = true, fTenBitEnabled = false, fHdrFrameReady = false, fScanConsole = false;
-    bool fL10rFlipEnabled = false;
+    bool fL10rFlipEnabled = false, fL10rHdrRequested = false;
+    static constexpr int kModeId = 0;
     unsigned depth = 0;
     bool fScan30 = false, fScanWant30 = false, fScanDemoted = false, fDviModeValidation = false;
     bool fModeSet = true, fConsoleCopied = false, fConsoleAperture = false;
@@ -131,7 +135,6 @@ struct FB {
 
     bool managesScanoutCopy() { return (fHdrEnabled || fTenBitEnabled) && !fDviModeValidation; }
     bool rmGpuReady() { return gpuReady; }
-    bool hdrAllowed() { return fHdrEnabled && !fDviModeValidation; }
     unsigned &primaryGate() { return headDepth; }
     void noteHdrFrame() { assert(management.depth && headDepth && !fScanConsole); fHdrFrameReady = true; }
     bool flipToMemory(void *memory, unsigned, unsigned, unsigned, int *rc, bool pure, UInt64 = 0, bool latch = false) {
@@ -145,7 +148,10 @@ struct FB {
         if (canFlip && fSurf->format == 1) latchStale = pixels[0];
         return canFlip;
     }
-    void modeSet(bool hdr, bool testOnly = false) {
+    int maxDepth() const { return fTenBitEnabled && !fDviModeValidation ? 1 : 0; }
+    bool hdrAllowed() const { return fHdrEnabled && !fDviModeValidation; }
+DEPTH_POLICY
+    void modeSet(bool hdr, bool testOnly = false, int id = kModeId) {
         DECISION
         NvKmsKapiCreateSurfaceParams params{};
         params.format = tenBit ? NvKmsSurfaceMemoryFormatX2B10G10R10 : NvKmsSurfaceMemoryFormatX8R8G8B8;
@@ -182,6 +188,13 @@ METHODS
 int main() {
     FB head;
     head.fTenBitEnabled = true;
+    head.fL10rHdrRequested = true;
+    assert(head.desktopDepthIsTenBit(0, true, true));
+    assert(head.desktopDepthIsTenBit(1, true, true));
+    assert(head.desktopDepthIsTenBit(0, true, false));
+    assert(!head.desktopDepthIsTenBit(1, true, false));
+    assert(!head.desktopDepthIsTenBit(0, false, false));
+    head.fL10rHdrRequested = false;
     head.modeSet(false);
     head.pixels[0] = 0xff000000;
     if (head.blue()) { printf("boot blue %u\n", head.blue()); return 3; }
@@ -277,7 +290,7 @@ int main() {
 
 
 def run(decision_text, implementations=methods):
-    source = fixture.replace('DECISION', decision_text).replace('PUBLISH', publish).replace('METHODS', implementations)
+    source = fixture.replace('DEPTH_POLICY', depth_policy).replace('DECISION', decision_text).replace('PUBLISH', publish).replace('METHODS', implementations)
     with tempfile.TemporaryDirectory() as scratch:
         path = Path(scratch)
         (path / 'test.cpp').write_text(source)

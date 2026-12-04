@@ -1,0 +1,5 @@
+#!/bin/bash
+set -eu
+uid=$(/usr/bin/stat -f %u /dev/console)
+[ "$uid" -ge 500 ] || exit 0
+exec /bin/launchctl asuser "$uid" /Library/NullMoth/l10r-color/publish-profile

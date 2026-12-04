@@ -19,6 +19,7 @@
 #define NVRM_VRAM_SCANOUT_COPY_ONLY 0x8u // Route the next frame through the copy path.
 
 #define NVRM_VRAM_SCANOUT_L10R_FLIP 0x10u // This 30-bit head accepts an l10r IOSurface directly.
+#define NVRM_VRAM_SCANOUT_HDR_BGRA_FLIP 0x20u // This HDR head accepts BGRA directly.
 
 #define NVRM_VRAM_BAR1_BUDGET (192ull * 1024ull * 1024ull)
 

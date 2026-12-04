@@ -42,6 +42,7 @@ enum : int { kIOReturnSuccess = 0, kIOReturnBusy = (int)0xe00002d5, kIOReturnIOE
 #define ALOG(...) ((void)0)
 #define NVRM_FLIP_ABI_VERSION 1
 #define NVRM_FLIP_FLAG_L10R 2u
+#define NVRM_FLIP_FLAG_HDR_BGRA 4u
 #define NVRM_FLIP_L10R_FN "nvFlipToSurfaceL10r"
 struct NVRMFlipRequest { unsigned int version, flags; void *kapiMemory; unsigned int width, height, pitch; int flipResult; unsigned long long allocationCookie; };
 static void nvSVZero(void *p, size_t n) { memset(p, 0, n); }

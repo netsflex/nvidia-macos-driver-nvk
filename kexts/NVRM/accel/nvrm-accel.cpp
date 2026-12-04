@@ -2484,9 +2484,10 @@ static void nvAccelIopAsyncRun(void *p0, void *)
     IOSurface *s = e->s; e->s = nullptr;
   again:
     const bool l10r = (e->f.flags & NVRM_FLIP_FLAG_L10R) != 0;
-    const bool ready = nvSurfWaitReady(s->getSurfaceID(), l10r);
+    const bool mustBeReady = l10r || (e->f.flags & NVRM_FLIP_FLAG_HDR_BGRA);
+    const bool ready = nvSurfWaitReady(s->getSurfaceID(), mustBeReady);
     IOReturn rr = kIOReturnBusy;
-    if (ready || !l10r) {
+    if (ready || !mustBeReady) {
         const OSSymbol *sym = OSSymbol::withCStringNoCopy(l10r ? NVRM_FLIP_L10R_FN : "nvFlipToSurfacePure");
         rr = sym ? e->fb->callPlatformFunction(sym, false, &e->f, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
         if (sym) sym->release();
@@ -2585,13 +2586,14 @@ static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pip
     const bool l10r = format == NV_IOP_FMT_L10R;
     if (format != NV_IOP_FMT_BGRA && (!l10r || fb->getProperty("NVRML10rFlipEnabled") != kOSBooleanTrue))
         return nvAccelIopFlipNo(2);
-    // A 30-bit head still needs the copy path for BGRA.
-    if (l10r || (gIopAsync && pipe && fb->getProperty("NVRMManagedScanoutCopy") == kOSBooleanTrue)) {
+    bool hdrBgra = false;
+    if (l10r || fb->getProperty("NVRMManagedScanoutCopy") == kOSBooleanTrue) {
         NVRMVramRequest scanout = {};
         scanout.version = NVRM_VRAM_ABI_VERSION;
         if (a->askFramebufferForScanout(&scanout, fb) != kIOReturnSuccess) return false;
-        if (l10r ? !(scanout.flags & NVRM_VRAM_SCANOUT_L10R_FLIP) : (scanout.flags & NVRM_VRAM_SCANOUT_COPY_ONLY))
-            return false;
+        hdrBgra = !l10r && (scanout.flags & NVRM_VRAM_SCANOUT_HDR_BGRA_FLIP);
+        if (l10r ? !(scanout.flags & NVRM_VRAM_SCANOUT_L10R_FLIP) :
+                   ((scanout.flags & NVRM_VRAM_SCANOUT_COPY_ONLY) && !hdrBgra)) return false;
     }
     NVResource *res = nullptr; NVVidMemory *vm = nullptr; void *kmem = nullptr; unsigned long long bytes = 0;
     if (nvAccelIopCacheGet(s, &res, &vm, &kmem, &bytes)) {
@@ -2627,8 +2629,10 @@ static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pip
     struct NVRMFlipRequest f; nvSVZero(&f, sizeof f);
     f.version = NVRM_FLIP_ABI_VERSION; f.kapiMemory = kmem; f.allocationCookie = vm->fAllocationCookie; f.width = (unsigned)W; f.height = (unsigned)H; f.pitch = (unsigned)P;
     if (l10r) f.flags = NVRM_FLIP_FLAG_L10R;
+    if (hdrBgra) f.flags = NVRM_FLIP_FLAG_HDR_BGRA;
     if (gIopAsync && pipe) return nvAccelIopAsyncStart(pipe, fb, head, s, &f);
-    if (!nvSurfWaitReady(s->getSurfaceID(), l10r) && l10r) {
+    const bool mustBeReady = l10r || hdrBgra;
+    if (!nvSurfWaitReady(s->getSurfaceID(), mustBeReady) && mustBeReady) {
         OSAddAtomic64(1, &gCntIopLate);
         return true;
     }

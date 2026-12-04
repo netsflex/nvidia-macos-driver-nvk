@@ -387,7 +387,8 @@ def main():
         assert 'sysctl_register_oid(&sysctl__debug_nvaccel_iop_l10r);' in source
         flip = method(source, "static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe)")
         assert 'format != NV_IOP_FMT_BGRA && (!l10r || fb->getProperty("NVRML10rFlipEnabled") != kOSBooleanTrue)' in flip
-        assert 'l10r ? !(scanout.flags & NVRM_VRAM_SCANOUT_L10R_FLIP) : (scanout.flags & NVRM_VRAM_SCANOUT_COPY_ONLY)' in flip
+        assert 'l10r ? !(scanout.flags & NVRM_VRAM_SCANOUT_L10R_FLIP) :' in flip
+        assert '((scanout.flags & NVRM_VRAM_SCANOUT_COPY_ONLY) && !hdrBgra)' in flip
         controls = (
             ("refuse-l10r", "from10 = (fmt == NV_IOP_FMT_L10R);", "from10 = false;", "l10r"),
             ("raw-l10r", "dp[x] = nv_iop_l10r_to_x8r8g8b8(sp[x]);", "dp[x] = sp[x];", "l10r"),

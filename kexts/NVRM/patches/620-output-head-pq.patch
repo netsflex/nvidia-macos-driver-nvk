@@ -1,0 +1,41 @@
+--- a/src/nvidia-modeset/kapi/interface/nvkms-kapi.h
++++ b/src/nvidia-modeset/kapi/interface/nvkms-kapi.h
+@@ -464,6 +464,7 @@
+         NvBool colorBpcChanged                 : 1;
+         NvBool vrrEnabledChanged               : 1;
+         NvBool colorRangeChanged               : 1;
++        NvBool enableHeadPq                    : 1;
+     } flags;
+
+     struct NvKmsKapiCursorRequestedConfig cursorRequestedConfig;
+--- a/src/nvidia-modeset/kapi/src/nvkms-kapi.c
++++ b/src/nvidia-modeset/kapi/src/nvkms-kapi.c
+@@ -3914,6 +3914,28 @@
+                 goto done;
+             }
+             flipParams->tf.val = tf;
++        }
++
++        // Apply head PQ independently of per-plane HDR metadata.
++        if (headRequestedConfig->flags.enableHeadPq) {
++            const struct NvKmsKapiLayerConfig *primary =
++                &headRequestedConfig->layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX].config;
++
++            if (requestedConfig->headsMask != (1u << head) ||
++                !headModeSetConfig->bActive || !headModeSetConfig->hdrInfoFrame.enabled ||
++                headModeSetConfig->hdrInfoFrame.eotf != NVKMS_INFOFRAME_EOTF_ST2084 ||
++                headRequestedConfig->flags.hdrInfoFrameChanged ||
++                headModeSetConfig->olut.enabled || !primary->surface ||
++                primary->hdrMetadata.enabled ||
++                primary->inputColorSpace != NVKMS_INPUT_COLOR_SPACE_NONE ||
++                primary->inputColorRange != NVKMS_INPUT_COLOR_RANGE_FULL ||
++                primary->inputTf != NVKMS_INPUT_TF_PQ) {
++                status = NV_FALSE;
++                goto done;
++            }
++
++            flipParams->tf.specified = NV_TRUE;
++            flipParams->tf.val = NVKMS_OUTPUT_TF_PQ;
+         }
+
+         flipParams->hdrInfoFrame.specified =
