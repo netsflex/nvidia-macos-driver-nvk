@@ -1,0 +1,33 @@
+--- a/src/nvidia-modeset/kapi/src/nvkms-kapi.c
++++ b/src/nvidia-modeset/kapi/src/nvkms-kapi.c
+@@ -3804,6 +3804,30 @@
+     nvKmsKapiFree(params);
+
+     return status;
++}
++
++void nvKmsKapiReadOutputColor(void *opaque, NvU32 display, NvS32 values[3]);
++
++void nvKmsKapiReadOutputColor(void *opaque, NvU32 display, NvS32 values[3])
++{
++    struct NvKmsKapiDevice *device = opaque;
++    const enum NvKmsDpyAttribute attributes[] = {
++        NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT,
++        NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC,
++        NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_RANGE,
++    };
++    struct NvKmsGetDpyAttributeParams attr = { };
++    attr.request.deviceHandle = device->hKmsDevice;
++    attr.request.dispHandle = device->hKmsDisp;
++    attr.request.dpyId = nvNvU32ToDpyId(display);
++    for (NvU32 i = 0; i < ARRAY_LEN(attributes); i++) {
++        values[i] = -1;
++        attr.request.attribute = attributes[i];
++        if (nvkms_ioctl_from_kapi_try_pmlock(device->pKmsOpen,
++                NVKMS_IOCTL_GET_DPY_ATTRIBUTE, &attr, sizeof(attr))) {
++            values[i] = (NvS32)attr.reply.value;
++        }
++    }
+ }
+
+ static NvBool ApplyModeSetConfig(

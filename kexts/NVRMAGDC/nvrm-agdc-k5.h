@@ -13,9 +13,19 @@
 #define NVK5_CAP_PLANESCALER  0x10u
 #define NVK5_TIMING_TAG       0x4b350001u
 #define NVK5_TIMING_WORDS     13
+#define NVK5_LINK_STATE_KEY   "NVRMAGDCLinkState"
 
 enum { NVK5_T_TAG, NVK5_T_PCLK, NVK5_T_HVIS, NVK5_T_HSS, NVK5_T_HSE, NVK5_T_HTOT, NVK5_T_VVIS, NVK5_T_VSS, NVK5_T_VSE, NVK5_T_VTOT,
        NVK5_T_REFRESH_MHZ, NVK5_T_HSYNCPOS, NVK5_T_VSYNCPOS };
+
+struct nvk5_wire_color {
+    uint16_t pixelEncoding, bitsPerColorComponent, colorimetry, dynamicRange;
+};
+struct nvk5_link_state {
+    uint32_t timing[NVK5_TIMING_WORDS];
+    struct nvk5_wire_color wire;
+};
+_Static_assert(sizeof(struct nvk5_link_state) == 60, "Framebuffer AGDC link state is 60 bytes");
 
 #pragma pack(push, 1)
 struct NVAGDCTiming {
@@ -109,7 +119,7 @@ static inline void nvk5_fill_planescaler(struct NVAGDCFBExtCap *c, const uint32_
 #define NVK5_R_CAPS         2
 #define NVK5_R_BADARG     (-1)
 #define NVK5_R_NOTFOUND   (-2)
-struct nvk5_head { const uint32_t *t; unsigned long tBytes; };
+struct nvk5_head { const uint32_t *t; unsigned long tBytes; const struct nvk5_wire_color *wire; };
 static inline int nvk5_answer_heads(unsigned cmd, const void *in, unsigned long inSize, void *out, unsigned long outSize,
                                     const struct nvk5_head *h, unsigned nh, int *why, int32_t *idxOut)
 {
@@ -130,13 +140,24 @@ static inline int nvk5_answer_heads(unsigned cmd, const void *in, unsigned long 
     const uint32_t *t = h[idx].t;
     int bad = t ? nvk5_timing_bad(t, h[idx].tBytes) : 0x31;
     if (bad) { *why = bad; return NVK5_R_NOTFOUND; }
-    if (link) { nvk5_fill_link_port((struct NVAGDCLinkConfig *)out, t, 1u + idx); return NVK5_R_LINK; }
+    if (link) {
+        struct NVAGDCLinkConfig *reply = (struct NVAGDCLinkConfig *)out;
+        nvk5_fill_link_port(reply, t, 1u + idx);
+        const struct nvk5_wire_color *wire = h[idx].wire;
+        if (wire) {
+            reply->timing.pixelEncoding = wire->pixelEncoding;
+            reply->timing.bitsPerColorComponent = wire->bitsPerColorComponent;
+            reply->timing.colorimetry = wire->colorimetry;
+            reply->timing.dynamicRange = wire->dynamicRange;
+        }
+        return NVK5_R_LINK;
+    }
     nvk5_fill_planescaler((struct NVAGDCFBExtCap *)out, t); return NVK5_R_CAPS;
 }
 static inline int nvk5_answer(unsigned cmd, const void *in, unsigned long inSize, void *out, unsigned long outSize,
                               const uint32_t *t, unsigned long tBytes, int *why)
 {
-    struct nvk5_head h0 = { t, tBytes }; int32_t idx;
+    struct nvk5_head h0 = { t, tBytes, 0 }; int32_t idx;
     return nvk5_answer_heads(cmd, in, inSize, out, outSize, &h0, 1, why, &idx);
 }
 #endif
