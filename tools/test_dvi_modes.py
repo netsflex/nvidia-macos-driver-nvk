@@ -83,8 +83,9 @@ struct NVRMNVDAFramebuffer {
     NvKmsKapiDevice *fDev=reinterpret_cast<NvKmsKapiDevice *>(1);
     NvKmsKapiDisplay fDisplay=0x100;NvKmsKapiConnector fConnector=1;
     NvKmsKapiDisplayMode fMode={},fKmsMode={};
-    NvU64 fDpUhbrPayload=0;
+    NvU64 fDpUhbrPayload=0, fDpHdrMaxPixelClock=0;
     bool refreshDpLink(){return false;}
+    void discoverDpHdrTimingRange(){}
     void publishTimingCaps(){}
     bool fHaveKmsMode=false,fDviModeValidation=false,fKmsModesLogged=false;
     unsigned fIndex=0,fEdidHits=0,fBootW=1920,fBootH=1080,fPitchAlign=256;

@@ -54,7 +54,7 @@ enum { kIOReturnSuccess, kIOReturnNoMemory, kIOReturnNotReady, kIOReturnBadArgum
 enum { NvKmsSurfaceMemoryFormatX8R8G8B8 = 1, NvKmsSurfaceMemoryFormatX2B10G10R10 = 2,
        NV_KMS_FLIP_RESULT_IN_PROGRESS = 2 };
 enum { kIODynamicRangeSDR = 1, kIODynamicRangeHDR10 = 2, kIOPixelEncodingRGB444 = 1,
-       kIOBitsPerColorComponent10 = 2, kIOColorimetryNativeRGB = 4 };
+       kIOBitsPerColorComponent10 = 2, kIOColorimetryNativeRGB = 4, kIOColorimetryBT2100 = 8 };
 
 struct IORecursiveLock { unsigned depth; };
 static IORecursiveLock management{};
@@ -97,6 +97,7 @@ struct IODetailedTimingInformationV2 {
     unsigned horizontalBlanking, verticalBlanking, dscCompressedBitsPerPixel, detailedTimingModeID;
     unsigned dynamicRange, pixelEncoding, bitsPerColorComponent, colorimetry;
     uint64_t pixelClock;
+    unsigned dscSliceWidth, dscSliceHeight;
 };
 struct NvKmsKapiDisplayMode { uint64_t clock; };
 static int gNDpy = 1;
@@ -165,14 +166,15 @@ struct FB {
                         unsigned rotation, bool hdr, bool justTest) {
         assert(id & 0x80);
         assert(!rotation && hdr && justTest && w == fBootW && h == fBootH);
-        assert(mode.clock <= nvrmDpHdrPixelClock(fDpUhbrPayload) && management.depth == 1);
+        assert(mode.clock <= (fDpHdrMaxPixelClock ? fDpHdrMaxPixelClock : nvrmDpHdrPixelClock(fDpUhbrPayload)) && management.depth == 1);
         ++validations;
         return allowHdrLink ? kIOReturnSuccess : kIOReturnUnsupported;
     }
     bool setScanout30(bool, int *), promoteScanout();
     void demoteScanout(), close(), restorePromotion();
     IOReturn copyScanout(const NVRMScanoutCopy &);
-    unsigned long long fDpUhbrPayload = 0;
+    unsigned long long fDpUhbrPayload = 0, fDpHdrMaxPixelClock = 0;
+    void setProperty(const char *, unsigned long long, unsigned) {}
     unsigned addHdrRefreshModes(unsigned, unsigned);
 };
 METHODS

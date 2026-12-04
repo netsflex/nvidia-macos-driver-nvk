@@ -571,6 +571,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     void publishRotatedSizes(bool force = true);
     bool dtIsCurrent(const IODetailedTimingInformationV2 &d) const;
     bool dtIsBootRaster(const IODetailedTimingInformationV2 &d) const;
+    IODisplayModeID defaultDisplayMode() const;
     IODetailedTimingInformationV2 fCurDT = {};
     NvU32 fPitchAlign = 256;
     NvU32 fScalerMaxW = 0, fScalerMaxH = 0;
@@ -596,6 +597,9 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     void publishAgdcTiming(bool committed);
     bool refreshDpLink();
     void resetDpLink();
+    bool fDpHdrRangeChecked = false;
+    NvU64 fDpHdrMaxPixelClock = 0;
+    void discoverDpHdrTimingRange();
     NvU64 fDpUhbrPayload = 0; // Highest trained UHBR payload observed for this connection.
     unsigned fDpRateMbps = 0, fDpLanes = 0;
     bool fDp21Enabled = false;
@@ -851,10 +855,8 @@ public:
     IOReturn setApertureEnable(IOPixelAperture, IOOptionBits) override { return kIOReturnSuccess; }
     IOReturn setStartupDisplayMode(IODisplayModeID, IOIndex) override { return kIOReturnSuccess; }
     IOReturn getStartupDisplayMode(IODisplayModeID *mode, IOIndex *depth) override
-        { if (mode) *mode = surroundActive() ? fCurId : kModeId; if (depth) *depth = 0; return kIOReturnSuccess; }
-    IOReturn connectFlags(IOIndex, IODisplayModeID, IOOptionBits *flags) override
-        { if (flags) *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
-          return kIOReturnSuccess; }
+        { if (mode) *mode = defaultDisplayMode(); if (depth) *depth = 0; return kIOReturnSuccess; }
+    IOReturn connectFlags(IOIndex, IODisplayModeID mode, IOOptionBits *flags) override;
     IOReturn setAttributeForConnection(IOIndex connectIndex, IOSelect attribute, uintptr_t value) override;
     IOItemCount getConnectionCount() override { return 1; }
     bool hasDDCConnect(IOIndex) override { return !fDpyLost && !fHidden && fEdidSize >= 128; }
@@ -1571,6 +1573,8 @@ bool NVRMNVDAFramebuffer::kapiInit()
         if (consoleSilenced && !consolePaused && getPlatform()) getPlatform()->setConsoleInfo(0, kPEEnableScreen);
         return false;
     }
+    discoverDpHdrTimingRange();
+    publishTimingCaps();
     {
         PE_Video cons; nvu_zero(&cons, sizeof cons);
         if (getPlatform() && getPlatform()->getConsoleInfo(&cons) == kIOReturnSuccess
@@ -3851,6 +3855,20 @@ bool NVRMNVDAFramebuffer::dtIsBootRaster(const IODetailedTimingInformationV2 &d)
     const UInt64 tot = (UInt64)(d.horizontalActive + d.horizontalBlanking) * (d.verticalActive + d.verticalBlanking);
     return tot && (NvU32)((d.pixelClock + tot / 2) / tot) == (fBootMode.timings.refreshRate + 500) / 1000;
 }
+IODisplayModeID NVRMNVDAFramebuffer::defaultDisplayMode() const
+{
+    if (surroundActive()) return (IODisplayModeID)fSurTiming.detailedTimingModeID;
+    // The basic boot ID can disappear once the equivalent detailed timing is
+    // published. Keep the startup ID and the default flag tied to the same SDR
+    // mode, independently of the current refresh rate and HDR state.
+    for (unsigned i = 0; i < fNDT; ++i) {
+        const auto &timing = fDT[i];
+        if (timing.dynamicRange != kIODynamicRangeHDR10 && dtIsBootRaster(timing))
+            return (IODisplayModeID)timing.detailedTimingModeID;
+    }
+    return kModeId;
+}
+
 void NVRMNVDAFramebuffer::dtToKapi(const IODetailedTimingInformationV2 *d, struct NvKmsKapiDisplayMode *m)
 {
     nvu_zero(m, sizeof *m);
@@ -3989,16 +4007,49 @@ void NVRMNVDAFramebuffer::resetDpLink()
 {
     if (!fDp21Enabled) return;
     fDpUhbrPayload = 0;
+    fDpHdrRangeChecked = false;
+    fDpHdrMaxPixelClock = 0;
     fDpRateMbps = fDpLanes = 0;
     removeProperty("NVRMDpLinkRateMbps");
     removeProperty("NVRMDpLaneCount");
     publishTimingCaps();
 }
 
+void NVRMNVDAFramebuffer::discoverDpHdrTimingRange()
+{
+    if (fDpHdrRangeChecked || !fDp21Enabled || !hdrAllowed() || !fKms || !fDev || !fMem ||
+        fDpyLost || fHeadSlept || fConsoleAperture || fIndex >= (unsigned)gNDpy ||
+        gDpy[fIndex].mst || gDpy[fIndex].hdaConnectorType != 0x400) return;
+
+    fDpHdrRangeChecked = true;
+    // Publish a stable native HDR range before WindowServer enumerates the
+    // display. A noncommitting RGB10 test can validate a mode before the
+    // current link has trained at the rate that mode requires.
+    for (NvU32 i = 0; i < 256; ++i) {
+        NvKmsKapiDisplayMode mode = {};
+        NvBool valid = NV_FALSE, preferred = NV_FALSE;
+        const int result = fKms->getDisplayMode(fDev, fDisplay, i, &mode, &valid, &preferred);
+        if (result < 0) break;
+        const auto &t = mode.timings;
+        if (!result || !valid || t.flags.interlaced || t.flags.doubleScan ||
+            t.hVisible != fBootW || t.vVisible != fBootH ||
+            t.pixelClockHz <= fDpHdrMaxPixelClock) continue;
+        if (switchMode(static_cast<IODisplayModeID>(0x10080u | (i << 8)), mode, t.hVisible, t.vVisible,
+                       0, true, true) == kIOReturnSuccess)
+            fDpHdrMaxPixelClock = t.pixelClockHz;
+    }
+    if (fDpHdrMaxPixelClock)
+        FBLOG("fb%u: NVKMS validated native HDR10 RGB through %llu Hz before mode enumeration",
+              fIndex, (unsigned long long)fDpHdrMaxPixelClock);
+}
+
 unsigned NVRMNVDAFramebuffer::addKmsRefreshModes(unsigned n)
 {
     if (!fKms || !fDev || !fDisplay) return n;
-    if (refreshDpLink()) publishTimingCaps();
+    const bool linkGrew = refreshDpLink();
+    const NvU64 priorHdrClock = fDpHdrMaxPixelClock;
+    discoverDpHdrTimingRange();
+    if (linkGrew || priorHdrClock != fDpHdrMaxPixelClock) publishTimingCaps();
     const unsigned cap = sizeof fDT / sizeof fDT[0], fromMac = n;
     // Publish a desktop timing for the boot raster too; the basic boot mode
     // alone is not a desktop-capable detailed timing.
@@ -4162,15 +4213,18 @@ unsigned NVRMNVDAFramebuffer::addHdrRefreshModes(unsigned first, unsigned count)
         return count;
 
     const unsigned cap = sizeof fDT / sizeof fDT[0], end = count;
-    // A higher timing range can also move a native timing into the list supplied by macOS.
-    for (unsigned i = fDpUhbrPayload ? 0 : first; i < end && count < cap; i++) {
+    unsigned added = 0;
+    const NvU64 hdrClockLimit = fDpHdrMaxPixelClock ? fDpHdrMaxPixelClock : nvrmDpHdrPixelClock(fDpUhbrPayload);
+    const bool wideRange = fDpHdrMaxPixelClock || fDpUhbrPayload;
+    for (unsigned i = wideRange ? 0 : first; i < end && count < cap; i++) {
         const auto &sdr = fDT[i];
-        // Only native DisplayPort timings that fit uncompressed at RGB10.
-        // NVKMS still has to accept the candidate in a test modeset.
+        // Only native DisplayPort timings within the HDR range. NVKMS must
+        // still accept this exact candidate in a noncommitting RGB10 test.
         if (sdr.horizontalScaled || sdr.verticalScaled || sdr.scalerFlags ||
             sdr.horizontalActive != fBootW || sdr.verticalActive != fBootH ||
-            sdr.dynamicRange == kIODynamicRangeHDR10 || sdr.dscCompressedBitsPerPixel ||
-            sdr.pixelClock > nvrmDpHdrPixelClock(fDpUhbrPayload)) continue;
+            sdr.dynamicRange == kIODynamicRangeHDR10 ||
+            (!wideRange && sdr.dscCompressedBitsPerPixel) ||
+            sdr.pixelClock > hdrClockLimit) continue;
         // Keep the driver namespace separate from mode IDs supplied by macOS.
         const UInt32 id = i < first ? (0x20080u + (i << 8)) : (sdr.detailedTimingModeID | 0x80u);
         bool listed = false;
@@ -4189,14 +4243,22 @@ unsigned NVRMNVDAFramebuffer::addHdrRefreshModes(unsigned first, unsigned count)
         hdr.dynamicRange = kIODynamicRangeHDR10;
         hdr.pixelEncoding = kIOPixelEncodingRGB444;
         hdr.bitsPerColorComponent = kIOBitsPerColorComponent10;
-        hdr.colorimetry = kIOColorimetryNativeRGB;
+        // Match the BT.2100/PQ output configured by submitConfig.
+        hdr.colorimetry = kIOColorimetryBT2100;
+        // SDR can carry a synthesized DSC hint from the low-rate boot link.
+        // The HDR clone uses the result of validating the actual timing.
+        hdr.dscCompressedBitsPerPixel = 0;
+        hdr.dscSliceWidth = 0;
+        hdr.dscSliceHeight = 0;
 
         struct NvKmsKapiDisplayMode mode = {};
         if (!edidModeFor(&hdr, &mode)) dtToKapi(&hdr, &mode);
         if (switchMode(static_cast<IODisplayModeID>(id), mode, hdr.horizontalActive, hdr.verticalActive,
                        0, true, true) != kIOReturnSuccess) continue;
         nvu_copy(&fDT[count++], &hdr, sizeof hdr);
+        ++added;
     }
+    setProperty("NVRMHDRModesAdded", (unsigned long long)added, 32);
     return count;
 }
 int NVRMNVDAFramebuffer::dtIndex(IODisplayModeID id) const
@@ -4318,7 +4380,7 @@ IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsK
     publishStartupTiming();
     // A modeset can retrain the DP link without changing the display.
     // A connect interrupt here puts WindowServer back into mode selection.
-    if (refreshDpLink()) publishTimingCaps();
+    if (refreshDpLink() && !fDpHdrMaxPixelClock) publishTimingCaps();
     return kIOReturnSuccess;
 }
 IOReturn NVRMNVDAFramebuffer::validateDetailedTiming(void *description, IOByteCount descripSize)
@@ -4490,8 +4552,9 @@ void NVRMNVDAFramebuffer::publishTimingCaps()
     IODisplayTimingRangeV1 r; nvu_zero(&r, sizeof r);
     r.minPixelClock = 25000000ull; r.maxPixelClock = 1200000000ull; r.maxPixelError = 0;
     if (grouped && fSurTiming.pixelClock > r.maxPixelClock) r.maxPixelClock = fSurTiming.pixelClock;
-    if (!grouped && fDpUhbrPayload && nvrmDpHdrPixelClock(fDpUhbrPayload) > r.maxPixelClock)
-        r.maxPixelClock = nvrmDpHdrPixelClock(fDpUhbrPayload);
+    const NvU64 dpClock = fDpHdrMaxPixelClock ? fDpHdrMaxPixelClock :
+        fDpUhbrPayload ? nvrmDpHdrPixelClock(fDpUhbrPayload) : 0;
+    if (!grouped && dpClock > r.maxPixelClock) r.maxPixelClock = dpClock;
     r.supportedSyncFlags = kIORangeSupportsSeparateSyncs |
         (!grouped && fVrrSupported && fVrrMinHz ? kIORangeSupportsVRR : 0);
     r.supportedSignalLevels = 0; r.supportedSignalConfigs = kIODigitalSignal;
@@ -4510,7 +4573,7 @@ void NVRMNVDAFramebuffer::publishTimingCaps()
     r.minVerticalSyncOffsetClocks = 0;  r.maxVerticalSyncOffsetClocks = 8192;
     r.minVerticalPulseWidthClocks = 1;  r.maxVerticalPulseWidthClocks = 8192;
     r.maxNumLinks = 1; r.minLink0PixelClock = 25000; r.maxLink0PixelClock = 1200000;
-    if (grouped || fDpUhbrPayload) r.maxLink0PixelClock = (UInt32)(r.maxPixelClock / 1000);
+    if (grouped || dpClock) r.maxLink0PixelClock = (UInt32)(r.maxPixelClock / 1000);
     r.supportedPixelEncoding = kIORangePixelEncodingRGB444; r.supportedBitsPerColorComponent = kIORangeBitsPerColorComponent8;
     r.supportedColorimetryModes = kIORangeColorimetryNativeRGB | kIORangeColorimetrysRGB;
     r.supportedDynamicRangeModes = kIORangeDynamicRangeSDR;
@@ -4543,9 +4606,9 @@ IOReturn NVRMNVDAFramebuffer::getInformationForDisplayMode(IODisplayModeID mode,
         info->refreshRate = tot ? (UInt32)((d.pixelClock << 16) / tot) : (60u << 16);
         info->maxDepthIndex = grouped ? 0 : maxDepth();
         info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (fRotationEnabled ? kDisplayModeAcceleratorBackedFlag : 0) | (scaled ? kDisplayModeNotPresetFlag | kDisplayModeValidForHiResFlag : 0);
-        if (grouped) info->flags |= kDisplayModeDefaultFlag | kDisplayModeNativeFlag;
-        if (!scaled && d.horizontalActive == fBootW && d.verticalActive == fBootH)
-            info->flags |= (fTransform ? 0 : kDisplayModeNativeFlag) | (fRotationEnabled ? kDisplayModeDefaultFlag : 0);
+        if (mode == defaultDisplayMode()) info->flags |= kDisplayModeDefaultFlag;
+        if (grouped || (!fTransform && !scaled && d.horizontalActive == fBootW && d.verticalActive == fBootH))
+            info->flags |= kDisplayModeNativeFlag;
         info->imageWidth = fEdidMmW; info->imageHeight = fEdidMmH;
         return kIOReturnSuccess;
     }
@@ -4553,10 +4616,20 @@ IOReturn NVRMNVDAFramebuffer::getInformationForDisplayMode(IODisplayModeID mode,
     info->nominalWidth = fBootW ? fBootW : fW; info->nominalHeight = fBootH ? fBootH : fH; info->maxDepthIndex = maxDepth();
     const NvU32 rr = fBootW ? fBootMode.timings.refreshRate : fMode.timings.refreshRate;
     info->refreshRate = rr ? (UInt32)(((UInt64)rr << 16) / 1000) : (60u << 16);
-    info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag | (fRotationEnabled ? kDisplayModeAcceleratorBackedFlag : 0);
+    info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (fRotationEnabled ? kDisplayModeAcceleratorBackedFlag : 0);
+    if (mode == defaultDisplayMode()) info->flags |= kDisplayModeDefaultFlag;
     info->imageWidth = fEdidMmW; info->imageHeight = fEdidMmH;
     return kIOReturnSuccess;
 }
+IOReturn NVRMNVDAFramebuffer::connectFlags(IOIndex, IODisplayModeID mode, IOOptionBits *flags)
+{
+    if (flags) {
+        *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag;
+        if (mode == defaultDisplayMode()) *flags |= kDisplayModeDefaultFlag;
+    }
+    return kIOReturnSuccess;
+}
+
 IOReturn NVRMNVDAFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID mode, IOTimingInformation *info)
 {
     if (!info) return kIOReturnUnsupportedMode;
@@ -5519,9 +5592,14 @@ IOReturn NVRMNVDAFramebuffer::getAttributeForConnection(IOIndex connectIndex, IO
         return kIOReturnSuccess;
     case kConnectionFlags:  if (value) *value = fInternal ? kIOConnectionBuiltIn : 0; return kIOReturnSuccess;
     case kConnectionColorModesSupported:       if (value) *value = 0x00000001; return kIOReturnSuccess;
-    case kConnectionColorDepthsSupported:      if (value) *value = 0x00000002; return kIOReturnSuccess;
-    case kConnectionControllerColorDepth:      if (value) *value = 0x00000002; return kIOReturnSuccess;
-    case kConnectionControllerDepthsSupported: if (value) *value = 0x00000002; return kIOReturnSuccess;
+    case kConnectionColorDepthsSupported:
+    case kConnectionControllerDepthsSupported:
+        if (value) *value = kIOBitsPerColorComponent8 |
+            ((maxDepth() || hdrAllowed()) ? kIOBitsPerColorComponent10 : 0);
+        return kIOReturnSuccess;
+    case kConnectionControllerColorDepth:
+        if (value) *value = fScan30 ? kIOBitsPerColorComponent10 : kIOBitsPerColorComponent8;
+        return kIOReturnSuccess;
     case kConnectionColorMode:                 if (value) *value = 0x00000001; return kIOReturnSuccess;
     case kConnectionDisplayFlags:              if (value) *value = 0; return kIOReturnSuccess;
     case kConnectionSupportsHLDDCSense:
