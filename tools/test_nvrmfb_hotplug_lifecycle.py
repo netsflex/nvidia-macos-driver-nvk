@@ -36,6 +36,17 @@ assert unlocked < hotplug.index('notify[f]->notifyConnectionChanged(500);')
 assert unlocked < hotplug.index('fb->reflip()')
 assert 'fb->fDpyLost = false;' in hotplug and 'fb->notifyConnectionChanged(500);' in hotplug
 assert 'fb->fSurf =' not in hotplug and 'fb->fSize =' not in hotplug
+assert 'fb->invalidateAgdcTiming();' in missing
+assert 'fb->invalidateAgdcTiming();' in hotplug[:hotplug.index('} else if (fb->fDpyLost || swapped)')]
+assert 'if (swapped) fb->invalidateAgdcTiming();' in hotplug
+assert 'invalidateAgdcTiming();' in extract(src, 'void NVRMNVDAFramebuffer::stop(')
+for marker in ('bool NVRMNVDAFramebuffer::reflip(', 'bool NVRMNVDAFramebuffer::applyMode(',
+               'IOReturn NVRMNVDAFramebuffer::switchMode('):
+    modeset = extract(src, marker)
+    assert (modeset.index('const unsigned agdcConnection = fAgdcConnectionGeneration')
+            < modeset.index('submitConfig(') < modeset.index('publishAgdcTiming(true, agdcConnection)'))
+invalidate_agdc = extract(src, 'void NVRMNVDAFramebuffer::invalidateAgdcTiming(')
+publish_agdc = extract(src, 'void NVRMNVDAFramebuffer::publishAgdcTiming(')
 fixture = r'''
 #include <cassert>
 #include <cstdint>
@@ -106,3 +117,129 @@ with tempfile.TemporaryDirectory() as td:
     subprocess.run(['clang++','-std=c++17','-Wall','-Wextra',str(cpp),'-o',str(temp/'check')],check=True)
     subprocess.run([str(temp/'check')],check=True)
 print('PASS: hotplug transition path; omitted handles require successful offline query; callback and relight run outside display gate; scanout stays allocated')
+
+agdc_fixture = r'''
+#include <cassert>
+#include <cstring>
+#include <map>
+#include <string>
+#include <vector>
+#include "nvrm-agdc-k5.h"
+#include "nvrm_output_color_abi.h"
+
+enum {
+    kIOPixelEncodingRGB444 = 1, kIOPixelEncodingYCbCr444 = 2,
+    kIOPixelEncodingYCbCr422 = 4, kIOPixelEncodingYCbCr420 = 8,
+    kIOBitsPerColorComponent6 = 1, kIOBitsPerColorComponent8 = 2,
+    kIOBitsPerColorComponent10 = 4, kIOBitsPerColorComponent12 = 8,
+    kIOColorimetryBT2100 = 0x200, kIOColorimetryNativeRGB = 1,
+    kIODynamicRangeHDR10 = 2, kIODynamicRangeSDR = 1
+};
+struct OSData {
+    std::vector<unsigned char> bytes;
+    static OSData *withBytes(const void *p, size_t n) {
+        auto b = static_cast<const unsigned char *>(p);
+        return new OSData{{b, b + n}};
+    }
+    void release() { delete this; }
+};
+struct OSSymbol {
+    static const OSSymbol *withCStringNoCopy(const char *) {
+        static OSSymbol symbol;
+        return &symbol;
+    }
+    void release() const {}
+};
+#define OSSafeReleaseNULL(o) do { if (o) (o)->release(); (o) = nullptr; } while (0)
+static int OSAddAtomic(int, volatile int *v) { return *v; }
+
+struct IOService {
+    int format = NVRM_OUTPUT_RGB, bpc = 10;
+    const IOService *getMetaClass() const { return this; }
+    const char *getClassName() const { return "NVRM"; }
+    IOService *getProvider() { return nullptr; }
+    void callPlatformFunction(const OSSymbol *, bool, NVRMOutputColorRequest *out,
+                              void *, void *, void *) {
+        out->format = format;
+        out->bpc = bpc;
+    }
+};
+struct NVRMNVDAFramebuffer {
+    unsigned fAgdcConnectionGeneration = 0;
+    bool fDpyLost = false, fHdrActive = true;
+    volatile int fStopping = 0;
+    struct {
+        struct {
+            uint32_t pixelClockHz = 594000000, hVisible = 3840, hSyncStart = 4000,
+                     hSyncEnd = 4050, hTotal = 4400, vVisible = 2160, vSyncStart = 2168,
+                     vSyncEnd = 2178, vTotal = 2250, refreshRate = 60000;
+            struct { bool hSyncNeg = false, vSyncNeg = false; } flags;
+        } timings;
+    } fMode;
+    IOService rm;
+    void *fDev = &rm;
+    uint32_t fDisplay = 1;
+    std::map<std::string, std::vector<unsigned char>> properties;
+    IOService *getProvider() { return &rm; }
+    bool setProperty(const char *key, const OSData *data) {
+        properties[key] = data->bytes;
+        return true;
+    }
+    void removeProperty(const char *key) { properties.erase(key); }
+    void invalidateAgdcTiming();
+    void publishAgdcTiming(bool, unsigned);
+};
+'''
+agdc_checks = r'''
+int main() {
+    NVRMNVDAFramebuffer fb;
+    fb.publishAgdcTiming(false, 0);
+    assert(fb.properties.count("NVRMTiming") && !fb.properties.count(NVK5_LINK_STATE_KEY));
+    fb.publishAgdcTiming(true, 0);
+    assert(fb.properties.count(NVK5_LINK_STATE_KEY));
+
+    fb.fDpyLost = true;
+    fb.invalidateAgdcTiming();
+    fb.publishAgdcTiming(true, fb.fAgdcConnectionGeneration);
+    assert(fb.properties.empty());
+
+    fb.fDpyLost = false;
+    fb.publishAgdcTiming(true, 0); // An old modeset completes after reconnect.
+    assert(fb.properties.empty());
+    fb.rm.format = NVRM_OUTPUT_YCBCR422;
+    fb.rm.bpc = 8;
+    fb.fHdrActive = false;
+    fb.publishAgdcTiming(true, fb.fAgdcConnectionGeneration);
+    nvk5_link_state state{};
+    const auto &bytes = fb.properties.at(NVK5_LINK_STATE_KEY);
+    assert(bytes.size() == sizeof(state));
+    std::memcpy(&state, bytes.data(), bytes.size());
+    assert(state.wire.pixelEncoding == kIOPixelEncodingYCbCr422);
+    assert(state.wire.bitsPerColorComponent == kIOBitsPerColorComponent8);
+    assert(state.wire.dynamicRange == kIODynamicRangeSDR);
+
+    const unsigned beforeSwap = fb.fAgdcConnectionGeneration;
+    fb.invalidateAgdcTiming(); // Same handle, new EDID, still connected.
+    fb.publishAgdcTiming(true, beforeSwap);
+    assert(fb.properties.empty());
+    fb.publishAgdcTiming(true, fb.fAgdcConnectionGeneration);
+    assert(fb.properties.count(NVK5_LINK_STATE_KEY));
+    fb.rm.bpc = -1;
+    fb.publishAgdcTiming(true, fb.fAgdcConnectionGeneration);
+    assert(fb.properties.empty());
+
+    fb.rm.bpc = 8;
+    fb.fStopping = 1;
+    fb.publishAgdcTiming(true, fb.fAgdcConnectionGeneration);
+    assert(fb.properties.empty());
+}
+'''
+with tempfile.TemporaryDirectory() as td:
+    temp = pathlib.Path(td)
+    cpp = temp / 'agdc.cpp'
+    cpp.write_text('\n'.join((agdc_fixture, invalidate_agdc, publish_agdc, agdc_checks)), encoding='utf-8')
+    subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
+                    '-I', str(root / 'kexts/NVRMAGDC'), '-I', str(root / 'kexts/NVRM'),
+                    str(cpp), '-o', str(temp / 'agdc')], check=True)
+    subprocess.run([str(temp / 'agdc')], check=True)
+print('PASS: AGDC clears obsolete and unavailable link snapshots and publishes fresh reconnect data')
