@@ -48,6 +48,8 @@ static __thread int g_app_edit_last;
 static char g_app_edit_ps_key;
 #include <CommonCrypto/CommonDigest.h>
 #include <sys/sysctl.h>
+#include <os/log.h>
+#include "nvmtl_core_display_depth.h"
 #ifndef NVMTL_RELEASE
 #define NVMTL_RELEASE 0
 #endif
@@ -1113,6 +1115,7 @@ static id nvmtl_refuse_before_init(id obj)
         nvlog("  NVK did not come up in this process - refusing to be the Metal device for %s", getprogname());
         return nil;
     }
+    nvmtl_core_depth_install(port);
     nvmtl_gl_caps_enable();
     nvmtl_photobooth_install();
     if (nvmtl_vk_vendor() == 0x10de) {   /* NVDEC/NVENC are NVIDIA engines reached through NVRM */
