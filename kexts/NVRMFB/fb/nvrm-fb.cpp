@@ -173,6 +173,13 @@ static const char kPixelFormats[] = IO32BitDirectPixels "\0";
 static const char kPixelFormats30[] = IO32BitDirectPixels "\0" kIO30BitDirectPixels "\0";
 static const IODisplayModeID kModeId = 1;
 static const unsigned kTraceMax = 900;
+static int gHdrHardwareCursor = 1;
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_hdr_hardware_cursor, CTLFLAG_RW | CTLFLAG_LOCKED,
+           &gHdrHardwareCursor, 0, "use calibrated hardware HDR cursor images");
+static int gHdrCompositedCursor = 1;
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_hdr_composited_cursor, CTLFLAG_RW | CTLFLAG_LOCKED,
+           &gHdrCompositedCursor, 0, "use the macOS composited cursor for HDR");
+
 
 // Laptop panel brightness. macOS gives the brightness keys and the brightness slider to its built-in
 // display, an AppleBacklightDisplay. IOGraphics creates one (AppleBacklightDisplay::probe) for a connection
@@ -628,6 +635,11 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     struct NvKmsKapiMemory *fCurMem = nullptr; struct NvKmsKapiSurface *fCurSurf = nullptr;
     void *fCurKva = nullptr; NvU32 fCurDim = 0;
     NvU32 fCurMaxPx = 0, fCurCompModes = 0;
+    bool fCursorHdrCalibrated = false;
+    bool fCursorComposited = false;
+    bool fCursorHdrImage = false;
+    bool fCursorGainChanged = false;
+    bool fCursorHdrTrialFailed = false;
     SInt32 fCurX = 0, fCurY = 0; bool fCurVisible = false; bool fCurHaveImage = false;
     unsigned fCurApplies = 0; int fCurRc = 0;
     // What the head's cursor shows since the last cursorApply that named its surface (fCurSurf or none). Unknown after a
@@ -1249,6 +1261,18 @@ bool NVRMNVDAFramebuffer::kapiInit()
     {
         fCurMaxPx     = ri->caps.maxCursorSizeInPixels;
         fCurCompModes = ri->caps.validCursorCompositionModes;
+        // The gain has been measured on the GB202 display engine.
+        for (auto *entry = getProvider(); entry; entry = entry->getProvider()) {
+            OSObject *profile = entry->copyProperty("nvrm-gpu-profile");
+            const auto *gpu = OSDynamicCast(OSDictionary, profile);
+            if (gpu) {
+                const auto *chip = OSDynamicCast(OSString, gpu->getObject("chip"));
+                fCursorHdrCalibrated = chip && chip->isEqualTo("GB202") &&
+                    (fCurCompModes & (1u << NVKMS_COMPOSITION_BLENDING_MODE_PREMULT_SURFACE_ALPHA));
+            }
+            OSSafeReleaseNULL(profile);
+            if (gpu) break;
+        }
         NvU64 fmts = ri->supportedSurfaceMemoryFormats[NVKMS_KAPI_LAYER_PRIMARY_IDX];
         UInt32 l10rFlip = 0;
         fL10rFlipEnabled = (fmts & (1ull << NvKmsSurfaceMemoryFormatA2R10G10B10)) &&
@@ -2875,12 +2899,17 @@ bool NVRMNVDAFramebuffer::cursorApply(bool imageChanged)
         x = fCurX; y = fCurY; visible = fCurVisible;
         IOSimpleLockUnlockEnableInterrupt(fCurStateLock, state);
     }
-    struct NvKmsKapiSurface *want = (visible && fCurHaveImage) ? fCurSurf : nullptr;
+    struct NvKmsKapiSurface *want = (visible && fCurHaveImage &&
+        !__atomic_load_n(&fCursorComposited, __ATOMIC_RELAXED)) ? fCurSurf : nullptr;
     const bool nameSurface = imageChanged || !fCurShownKnown || want != fCurShown;
     if (nameSurface) {
         cr->surface = want;
         cr->compParams.compMode    = NVKMS_COMPOSITION_BLENDING_MODE_PREMULT_ALPHA;
         cr->compParams.surfaceAlpha = 0;
+        if (want && (fCursorHdrImage || fCursorGainChanged)) {
+            cr->compParams.compMode = NVKMS_COMPOSITION_BLENDING_MODE_PREMULT_SURFACE_ALPHA;
+            cr->compParams.surfaceAlpha = fCursorHdrImage ? 0xA3 : 0xA5;
+        }
         cr->flags.surfaceChanged = NV_TRUE;
     }
     cr->dstX = (NvS16)x; cr->dstY = (NvS16)y;
@@ -2895,6 +2924,12 @@ bool NVRMNVDAFramebuffer::cursorApply(bool imageChanged)
     if (nameSurface) {
         fCurShownKnown = ok && rep->flipResult == NV_KMS_FLIP_RESULT_SUCCESS;
         fCurShown = want;
+        if (fCurShownKnown && cr->compParams.surfaceAlpha) {
+            const bool raised = cr->compParams.surfaceAlpha == 0xA3;
+            if (raised != fCursorGainChanged)
+                FBLOG("cursor normalization: %s", raised ? "HDR gain matched to composited cursor" : "baseline");
+            fCursorGainChanged = raised;
+        }
     }
     if (fCurApplies < 3 || (fCurApplies % 1000) == 0)
         FBLOG("cursor apply %u: ok %u rc %d at %d,%d visible %u",
@@ -2921,6 +2956,8 @@ static bool nvrmPackCursor(UInt32 *dst, unsigned dim, const UInt32 *src,
     }
     return true;
 }
+#include "nvrm-hdr-cursor.h"
+
 IOReturn NVRMNVDAFramebuffer::setCursorImage(void *cursorImage)
 {
     NVRMDisplayGate gate; if (!gate.valid()) return kIOReturnUnsupported;
@@ -2930,6 +2967,28 @@ IOReturn NVRMNVDAFramebuffer::setCursorImage(void *cursorImage)
 }
 IOReturn NVRMNVDAFramebuffer::setCursorImageLocked(void *cursorImage)
 {
+    const bool hdr = fModeSet && fHdrActive;
+    const bool trial = hdr && fCursorHdrCalibrated && __atomic_load_n(&gHdrHardwareCursor, __ATOMIC_RELAXED) == 1;
+    if (!trial) fCursorHdrTrialFailed = false;
+    const bool hwHdr = trial && fL10rColorActive && !fCursorHdrTrialFailed;
+    auto setComposition = [&](bool composited) {
+        if (__atomic_exchange_n(&fCursorComposited, composited, __ATOMIC_RELAXED) != composited) {
+            setProperty("NVRMHDRCursorFallbackRequested", composited ? kOSBooleanTrue : kOSBooleanFalse);
+            FBLOG("cursor composition: %s", composited ? "HDR desktop" : "hardware plane");
+        }
+    };
+    auto useComposited = [&]() {
+        setComposition(true);
+        fCursorHdrImage = false;
+        if (fCurHaveImage) {
+            fCurHaveImage = false;
+            cursorApply();
+        }
+        return kIOReturnUnsupported;
+    };
+    if (hdr && !hwHdr && __atomic_load_n(&gHdrCompositedCursor, __ATOMIC_RELAXED))
+        return useComposited();
+
     size_t bytes = (size_t)fCurDim * fCurDim * sizeof(UInt32);
     UInt32 *staging = (UInt32 *)IOMalloc(bytes);
     if (!staging) return kIOReturnNoMemory;
@@ -2966,7 +3025,9 @@ IOReturn NVRMNVDAFramebuffer::setCursorImageLocked(void *cursorImage)
             img = turned; w = dw; h = dh;
         }
     }
-    bool packed = converted && nvrmPackCursor((UInt32 *)fCurKva, fCurDim, img, w, h);
+    const bool packed = converted && (hwHdr ?
+        nvrmPackHdrCursor((UInt32 *)fCurKva, fCurDim, img, w, h) :
+        nvrmPackCursor((UInt32 *)fCurKva, fCurDim, img, w, h));
     if (packed) {
         IOInterruptState state = IOSimpleLockLockDisableInterrupt(fCurStateLock);
         fCurHotX = hx; fCurHotY = hy; fCurTurnedHotX = thx; fCurTurnedHotY = thy;
@@ -2974,6 +3035,11 @@ IOReturn NVRMNVDAFramebuffer::setCursorImageLocked(void *cursorImage)
     }
     if (turned) IOFree(turned, bytes);
     IOFree(staging, bytes);
+    if (hwHdr && converted && !packed) {
+        fCursorHdrTrialFailed = true;
+        FBLOG("HDR hardware cursor trial stopped: PQ sample outside calibrated range");
+        return useComposited();
+    }
     if (!packed) {
         bool hadImage = fCurHaveImage;
         fCurHaveImage = false;
@@ -2983,16 +3049,30 @@ IOReturn NVRMNVDAFramebuffer::setCursorImageLocked(void *cursorImage)
         return kIOReturnUnsupported;
     }
     __asm__ __volatile__("sfence" ::: "memory");
+    const bool firstHdrImage = hwHdr && !fCursorHdrImage;
+    fCursorHdrImage = hwHdr;
+    setComposition(false);
     fCurHaveImage = true;
     static unsigned images;
     if (++images <= 4) FBLOG("K8 cursor image %u: %ux%u hot %u,%u plane %u",
         images, (unsigned)ci.cursorWidth, (unsigned)ci.cursorHeight,
         (unsigned)ci.cursorHotSpotX, (unsigned)ci.cursorHotSpotY, fCurDim);
-    if (!cursorApply(true)) { fCurHaveImage = false; cursorApply(); return kIOReturnUnsupported; }
+    if (!cursorApply(true)) {
+        if (hwHdr) {
+            fCursorHdrTrialFailed = true;
+            FBLOG("HDR hardware cursor trial stopped: cursor submission failed");
+            return useComposited();
+        }
+        fCurHaveImage = false;
+        cursorApply();
+        return kIOReturnUnsupported;
+    }
+    if (firstHdrImage) FBLOG("HDR hardware cursor: PQ decode and linear alpha, %ux%u", w, h);
     return kIOReturnSuccess;
 }
 IOReturn NVRMNVDAFramebuffer::setCursorState(SInt32 x, SInt32 y, bool visible)
 {
+    if (__atomic_load_n(&fCursorComposited, __ATOMIC_RELAXED)) return kIOReturnUnsupported;
     if (!fCurSurf || !fCursorCall || !fCurStateLock) return kIOReturnUnsupported;
     IOInterruptState state = IOSimpleLockLockDisableInterrupt(fCurStateLock);
     {
@@ -4455,6 +4535,10 @@ IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsK
     }
     if (!ok) { if (!fSubmissionFaulted) fKms->destroySurface(fDev, ns); return kIOReturnUnsupportedMode; }
     struct NvKmsKapiSurface *old = fSurf;
+    if (fHdrActive != hdr && fCursorHdrImage) {
+        fCursorHdrImage = false;
+        fCurHaveImage = false;
+    }
     fHdrActive = hdr;
     fL10rHdrValidated = hdrL10rValidated;
     fBgraHdrValidated = hdrBgraValidated;
@@ -4469,6 +4553,8 @@ IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsK
     fSurf = ns; fFrontSurf = ns; fMode = m; fW = w; fH = h; fPitch = pitch;
     fRasterW = m.timings.hVisible; fRasterH = m.timings.vVisible;
     fCurId = id; fModeDepth = depth; fModeSet = true; fModeSwitches++;
+    if (!hdr && __atomic_exchange_n(&fCursorComposited, false, __ATOMIC_RELAXED))
+        setProperty("NVRMHDRCursorFallbackRequested", kOSBooleanFalse);
     fCurShownKnown = false;   // the mode set named no cursor
     publishFlipWait();
     fHwVblTries = 0;   // a new mode gets its own hardware-vblank tries (fModeSet stays set, so vblFire would not reset them)
@@ -4998,6 +5084,8 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_lean);
     sysctl_register_oid(&sysctl__debug_nvrmfb_l10r_color_profile);
     sysctl_register_oid(&sysctl__debug_nvrmfb_l10r_color_enabled);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_hdr_composited_cursor);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_hdr_hardware_cursor);
     sysctl_register_oid(&sysctl__debug_nvrmfb_l10r_hdr_flips);
     sysctl_register_oid(&sysctl__debug_nvrmfb_bgra_hdr_flips);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_waits);

@@ -1,0 +1,35 @@
+--- a/src/nvidia-modeset/src/nvkms-evo4.c
++++ b/src/nvidia-modeset/src/nvkms-evo4.c
+@@ -1010,6 +1010,23 @@
+             DRF_DEF(C97D, _HEAD_SET_PRESENT_CONTROL_CURSOR, _MODE, _MONO));
+
+     SetCursorSurfaceAddress(pDevEvo, pChannel, pSurfaceDesc, offset, head);
++
++    /* Local macOS cursor color scale tags, independent of plane opacity. */
++    const NvU8 scaleTag = pCursorCompParams->surfaceAlpha;
++    const NvBool calibratedScale = pSurfaceEvo &&
++        pDevEvo->coreChannelDma.coreChannelClass == NVCA7D_CORE_CHANNEL_DMA &&
++        pCursorCompParams->blendingMode[1] == NVKMS_COMPOSITION_BLENDING_MODE_PREMULT_SURFACE_ALPHA &&
++        (scaleTag == 0xA3 || scaleTag == 0xA5);
++    if (calibratedScale) {
++        /* Half the measured HDR gain for the composited white match.
++         * Use the estimated 40 cd/m² baseline when leaving the trial. */
++        const NvU16 scale = scaleTag == 0xA3 ? 0x4000 : 0x1000;
++        nvDmaSetStartEvoMethod(pChannel, NVCA7D_HEAD_SET_CURSOR_COLOR_NORM_SCALE(head), 1);
++        nvDmaSetEvoMethodData(pChannel,
++            DRF_NUM(CA7D, _HEAD_SET_CURSOR_COLOR_NORM_SCALE, _VALUE, scale));
++        nvEvoLogDev(pDevEvo, EVO_LOG_INFO,
++                         "cursor normalization: head %d value 0x%04x", head, scale);
++    }
+
+     nvDmaSetStartEvoMethod(pChannel, NVC97D_HEAD_SET_CONTROL_CURSOR(head), 1);
+     nvDmaSetEvoMethodData(pChannel, headSetControlCursorValue);
+@@ -1057,7 +1074,7 @@
+     case NVKMS_COMPOSITION_BLENDING_MODE_PREMULT_SURFACE_ALPHA:
+         nvDmaSetEvoMethodData(pChannel,
+             DRF_NUM(C97D, _HEAD_SET_CONTROL_CURSOR_COMPOSITION, _K1,
+-                    pCursorCompParams->surfaceAlpha) |
++                    calibratedScale ? 255 : pCursorCompParams->surfaceAlpha) |
+             DRF_DEF(C97D, _HEAD_SET_CONTROL_CURSOR_COMPOSITION,
+                     _CURSOR_COLOR_FACTOR_SELECT, _K1) |
+             DRF_DEF(C97D, _HEAD_SET_CONTROL_CURSOR_COMPOSITION,
