@@ -76,19 +76,44 @@ static IOReturn nvdaK5Answer(IOService *fb, unsigned int cmd, unsigned long *in,
 {
     IOService *slot[kAgdcMaxFB]; unsigned nh = gAgdcNFB;
     if (nh == 0 || nh > kAgdcMaxFB) { slot[0] = fb; nh = 1; } else for (unsigned i = 0; i < nh; i++) slot[i] = gAgdcFB[i];
-    uint32_t t[kAgdcMaxFB][NVK5_TIMING_WORDS]; struct nvk5_head h[kAgdcMaxFB];
+    nvk5_link_state state[kAgdcMaxFB] = {};
+    nvk5_head h[kAgdcMaxFB] = {};
     for (unsigned i = 0; i < nh; i++) {
-        unsigned long tBytes = 0; bool have = false;
-        OSObject *o = slot[i] ? slot[i]->copyProperty("NVRMTiming") : NULL; OSData *d = OSDynamicCast(OSData, o);
-        if (d) { have = true; tBytes = d->getLength(); bzero(t[i], sizeof t[i]); if (tBytes == sizeof t[i]) memcpy(t[i], d->getBytesNoCopy(), sizeof t[i]); }
+        if (!slot[i]) continue;
+        OSObject *o = slot[i]->copyProperty(NVK5_LINK_STATE_KEY);
+        auto *d = OSDynamicCast(OSData, o);
+        if (d && d->getLength() == sizeof(state[i])) {
+            memcpy(&state[i], d->getBytesNoCopy(), sizeof(state[i]));
+            h[i] = { state[i].timing, sizeof(state[i].timing), &state[i].wire };
+        }
         OSSafeReleaseNULL(o);
-        h[i].t = have ? t[i] : NULL; h[i].tBytes = tBytes;
+        if (h[i].wire) continue;
+        o = slot[i]->copyProperty("NVRMTiming");
+        d = OSDynamicCast(OSData, o);
+        if (d) {
+            h[i] = { state[i].timing, d->getLength(), nullptr };
+            if (h[i].tBytes == sizeof(state[i].timing))
+                memcpy(state[i].timing, d->getBytesNoCopy(), h[i].tBytes);
+        }
+        OSSafeReleaseNULL(o);
     }
     int why = 0; int32_t idx = -1;
     int r = nvk5_answer_heads(cmd, in, inSize, out, outSize ? *outSize : 0, h, nh, &why, &idx);
     const UInt32 bit = (idx >= 0 && idx < 32) ? (1u << idx) : 0;
     if (bit) OSBitOrAtomic(bit, (volatile UInt32 *)&gAgdcK5Asked);
-    if (r == NVK5_R_LINK) { OSAddAtomic64(1, &gAgdcK5Link); OSBitOrAtomic(bit, (volatile UInt32 *)&gAgdcK5LinkMask); return kIOReturnSuccess; }
+    if (r == NVK5_R_LINK) {
+        OSAddAtomic64(1, &gAgdcK5Link);
+        OSBitOrAtomic(bit, (volatile UInt32 *)&gAgdcK5LinkMask);
+        const auto &wire = reinterpret_cast<const NVAGDCLinkConfig *>(out)->timing;
+        static UInt64 seen[kAgdcMaxFB];
+        const UInt64 key = (UInt64)wire.pixelEncoding << 48 | (UInt64)wire.bitsPerColorComponent << 32 |
+                           (UInt64)wire.colorimetry << 16 | wire.dynamicRange;
+        if (__atomic_exchange_n(&seen[idx], key, __ATOMIC_RELAXED) != key)
+            IOLog("NVRMAGDC link response: fb=%d source=%s encoding=%#x bpc=%#x colorimetry=%#x range=%#x\n",
+                  idx, h[idx].wire ? "committed" : "firmware",
+                  wire.pixelEncoding, wire.bitsPerColorComponent, wire.colorimetry, wire.dynamicRange);
+        return kIOReturnSuccess;
+    }
     if (r == NVK5_R_CAPS) { OSAddAtomic64(1, &gAgdcK5Caps); OSBitOrAtomic(bit, (volatile UInt32 *)&gAgdcK5CapsMask); return kIOReturnSuccess; }
     if (r == NVK5_R_UNSUPPORTED) return kIOReturnUnsupported;
     if (r == NVK5_R_NOTFOUND && idx >= 0 && (unsigned)idx < nh && !slot[idx]) why = 0x30;

@@ -12,6 +12,8 @@
 #include "nvrm_aspm.h"
 #include "nvrm_shutdown_plan.h"
 #include "nvrm_ddc_abi.h"
+#include "nvrm_output_color_abi.h"
+extern "C" void nvKmsKapiReadOutputColor(void *device, uint32_t display, int32_t values[3]);
 #include "nv_rtd3_demand.h"
 #include "nv_rtd3_policy.h"
 #include "nvrm_console_abi.h"
@@ -2620,6 +2622,16 @@ IOReturn NVRM::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, voi
     if (fn && fn->isEqualTo("NVRMBacklight")) {      // NVRMFB: laptop panel brightness. p1 = NvU32 *percent, p2 != NULL sets it
         NvU32 *percent = (NvU32 *)p1; if (!percent) return kIOReturnBadArgument;
         return nvkms_xnu_backlight(p2 != NULL, percent) ? kIOReturnSuccess : kIOReturnNotFound;
+    }
+    if (fn && fn->isEqualTo(NVRM_OUTPUT_COLOR_FN)) {
+        auto *request = static_cast<NVRMOutputColorRequest *>(p1);
+        if (!request || !request->device || !request->display) return kIOReturnBadArgument;
+        int32_t values[3];
+        nvKmsKapiReadOutputColor(request->device, request->display, values);
+        request->format = values[0];
+        request->bpc = values[1];
+        request->range = values[2];
+        return kIOReturnSuccess;
     }
     if (fn && fn->isEqualTo(NVRM_DP_LINK_FN)) {
         if (!p1) return kIOReturnBadArgument;

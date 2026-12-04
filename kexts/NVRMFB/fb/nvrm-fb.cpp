@@ -45,6 +45,8 @@ static inline thread_call_t nvrmfbCall(thread_call_func_t fn, thread_call_param_
 #include "nvrm-hud.h"
 #include "nvrm-fb-safety.h"
 #include "nvrm-dp-link.h"
+#include "../../NVRMAGDC/nvrm-agdc-k5.h"
+#include "../../NVRM/nvrm_output_color_abi.h"
 #include "nvrmfb_scanout_reserve.h"
 #include "nvrm-rotation.h"
 #include "../../NVRM/nvrm_display_identity.h"
@@ -591,6 +593,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     IOReturn switchMode(IODisplayModeID id, const struct NvKmsKapiDisplayMode &m, NvU32 w, NvU32 h,
                         UInt32 transform, bool hdr = false, bool testOnly = false, IOIndex depth = 0);
     void publishTimingCaps();
+    void publishAgdcTiming(bool committed);
     bool refreshDpLink();
     void resetDpLink();
     NvU64 fDpUhbrPayload = 0; // Highest trained UHBR payload observed for this connection.
@@ -1423,14 +1426,7 @@ bool NVRMNVDAFramebuffer::kapiInit()
     }
     validateInitialDviMode();
     fW = fMode.timings.hVisible; fH = fMode.timings.vVisible;
-    {
-        const struct NvKmsKapiDisplayModeTimings &k5t = fMode.timings;
-        UInt32 k5[13] = { 0x4b350001u, k5t.pixelClockHz, k5t.hVisible, k5t.hSyncStart, k5t.hSyncEnd, k5t.hTotal, k5t.vVisible, k5t.vSyncStart,
-                          k5t.vSyncEnd, k5t.vTotal, k5t.refreshRate, k5t.flags.hSyncNeg ? 0u : 1u, k5t.flags.vSyncNeg ? 0u : 1u };
-        OSData *k5d = OSData::withBytes(k5, sizeof k5);
-        if (k5d) { setProperty("NVRMTiming", k5d); k5d->release(); }
-        else FBLOG("K5: NVRMTiming NOT published (no memory) — AGDC link queries will answer NotFound");
-    }
+    publishAgdcTiming(false);
     fPitch = (fW * 4 + pitchAlign - 1) & ~(pitchAlign - 1);
     fSize = ((NvU64)fPitch * fH + 0xffff) & ~0xffffull;
     {
@@ -2535,6 +2531,7 @@ bool NVRMNVDAFramebuffer::reflip()
     NvBool ok = submitConfig(cfg, rep, NV_TRUE);
     fReflipRc = ok ? (int)rep->flipResult : -1;
     IOFree(cfg, sizeof *cfg); IOFree(rep, sizeof *rep);
+    if (ok) publishAgdcTiming(true);
     return ok ? true : false;
 }
 // A table whose every entry is zero would black the panel for as long as it stays applied. macOS sends one when a
@@ -3203,6 +3200,7 @@ bool NVRMNVDAFramebuffer::applyMode()
     }
     IOFree(cfg, sizeof *cfg); IOFree(rep, sizeof *rep);
     fModeSet = ok;
+    if (ok) publishAgdcTiming(true);
     fCurShownKnown = false;   // the mode set named no cursor
     publishCursorGeometry(nullptr);
     publishFlipWait();
@@ -3699,6 +3697,49 @@ IOReturn NVRMNVDAFramebuffer::setDisplayMode(IODisplayModeID mode, IOIndex depth
     if (result == kIOReturnSuccess) refreshDisplayAudioProperties();
     return result;
 }
+void NVRMNVDAFramebuffer::publishAgdcTiming(bool committed)
+{
+    const auto &t = fMode.timings;
+    nvk5_link_state state = {{
+        NVK5_TIMING_TAG, t.pixelClockHz, t.hVisible, t.hSyncStart, t.hSyncEnd, t.hTotal,
+        t.vVisible, t.vSyncStart, t.vSyncEnd, t.vTotal, t.refreshRate,
+        t.flags.hSyncNeg ? 0u : 1u, t.flags.vSyncNeg ? 0u : 1u,
+    }, {}};
+    if (OSData *legacy = OSData::withBytes(state.timing, sizeof(state.timing))) {
+        setProperty("NVRMTiming", legacy);
+        legacy->release();
+    }
+    if (!committed) return;
+
+    NVRMOutputColorRequest output = { fDev, fDisplay, -1, -1, -1 };
+    IOService *rm = getProvider();
+    while (rm && strcmp(rm->getMetaClass()->getClassName(), "NVRM") != 0) rm = rm->getProvider();
+    const OSSymbol *fn = OSSymbol::withCStringNoCopy(NVRM_OUTPUT_COLOR_FN);
+    if (rm && fn) rm->callPlatformFunction(fn, false, &output, nullptr, nullptr, nullptr);
+    OSSafeReleaseNULL(fn);
+
+    switch (output.format) {
+    case NVRM_OUTPUT_RGB: state.wire.pixelEncoding = kIOPixelEncodingRGB444; break;
+    case NVRM_OUTPUT_YCBCR444: state.wire.pixelEncoding = kIOPixelEncodingYCbCr444; break;
+    case NVRM_OUTPUT_YCBCR422: state.wire.pixelEncoding = kIOPixelEncodingYCbCr422; break;
+    case NVRM_OUTPUT_YCBCR420: state.wire.pixelEncoding = kIOPixelEncodingYCbCr420; break;
+    }
+    switch (output.bpc) {
+    case 6: state.wire.bitsPerColorComponent = kIOBitsPerColorComponent6; break;
+    case 8: state.wire.bitsPerColorComponent = kIOBitsPerColorComponent8; break;
+    case 10: state.wire.bitsPerColorComponent = kIOBitsPerColorComponent10; break;
+    case 12: state.wire.bitsPerColorComponent = kIOBitsPerColorComponent12; break;
+    }
+    state.wire.colorimetry = fHdrActive ? kIOColorimetryBT2100 : kIOColorimetryNativeRGB;
+    state.wire.dynamicRange = fHdrActive ? kIODynamicRangeHDR10 : kIODynamicRangeSDR;
+    if (OSData *snapshot = OSData::withBytes(&state, sizeof(state))) {
+        setProperty(NVK5_LINK_STATE_KEY, snapshot);
+        snapshot->release();
+    } else {
+        removeProperty(NVK5_LINK_STATE_KEY);
+    }
+}
+
 void NVRMNVDAFramebuffer::publishStartupTiming()
 {
     if (!fRotationEnabled) return;
@@ -4271,13 +4312,7 @@ IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsK
     publishCursorGeometry(nullptr);
     if (old && old != ns) fKms->destroySurface(fDev, old);
     if (fRetiredSurf) { fKms->destroySurface(fDev, fRetiredSurf); fRetiredSurf = nullptr; }
-    {
-        const struct NvKmsKapiDisplayModeTimings &k5t = fMode.timings;
-        UInt32 k5[13] = { 0x4b350001u, k5t.pixelClockHz, k5t.hVisible, k5t.hSyncStart, k5t.hSyncEnd, k5t.hTotal, k5t.vVisible, k5t.vSyncStart,
-                          k5t.vSyncEnd, k5t.vTotal, k5t.refreshRate, k5t.flags.hSyncNeg ? 0u : 1u, k5t.flags.vSyncNeg ? 0u : 1u };
-        OSData *k5d = OSData::withBytes(k5, sizeof k5);
-        if (k5d) { setProperty("NVRMTiming", k5d); k5d->release(); }
-    }
+    publishAgdcTiming(true);
     setProperty("NVRMModeSwitches", (unsigned long long)fModeSwitches, 32);
     setProperty("NVRMRotation", (unsigned long long)transform, 32);
     publishStartupTiming();
