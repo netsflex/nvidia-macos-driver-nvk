@@ -73,3 +73,13 @@ struct NVRMEdpBacklightRequest {
     bool set;
     unsigned percent;
 };
+
+// Read the settings configured on the transmitter. UHBR is in 10 Mb/s per lane.
+#define NVRM_DP_LINK_FN "NVRMDpLink"
+struct NVRMDpLinkRequest {
+    unsigned gpuId;
+    unsigned displayId;
+    unsigned lanes;
+    unsigned uhbrRate;
+    unsigned legacyRate;
+};

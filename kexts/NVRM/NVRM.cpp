@@ -18,6 +18,7 @@
 
 extern "C" int nvrm_ddc_transfer(struct NVRMDdcRequest *);
 extern "C" int nvrm_edp_backlight(struct NVRMEdpBacklightRequest *);
+extern "C" int nvrm_dp_link(struct NVRMDpLinkRequest *);
 extern "C" void nv_xnu_power_refresh(void);   // nv_xnu_power.cpp
 #include <IOKit/IOService.h>
 #include "nvrm_display_identity.h"
@@ -2619,6 +2620,12 @@ IOReturn NVRM::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, voi
     if (fn && fn->isEqualTo("NVRMBacklight")) {      // NVRMFB: laptop panel brightness. p1 = NvU32 *percent, p2 != NULL sets it
         NvU32 *percent = (NvU32 *)p1; if (!percent) return kIOReturnBadArgument;
         return nvkms_xnu_backlight(p2 != NULL, percent) ? kIOReturnSuccess : kIOReturnNotFound;
+    }
+    if (fn && fn->isEqualTo(NVRM_DP_LINK_FN)) {
+        if (!p1) return kIOReturnBadArgument;
+        NvXnuPmUse pmUse(true);
+        if (!pmUse.allowed()) return kIOReturnNotReady;
+        return nvrm_dp_link(static_cast<NVRMDpLinkRequest *>(p1)) ? kIOReturnIOError : kIOReturnSuccess;
     }
     if (fn && (fn->isEqualTo(NVRM_DDC_FN) || fn->isEqualTo(NVRM_EDP_BACKLIGHT_FN))) {
         if (!p1) return kIOReturnBadArgument;

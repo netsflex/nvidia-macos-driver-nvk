@@ -36,9 +36,11 @@ assert 'if (fScan30 || fScanWant30 || fScanConsole) return false;' in method('bo
 fixture = r'''
 #include <cassert>
 #include <cstdint>
+#include <initializer_list>
 #include <cstdio>
 #include <cstring>
 #include "nvrm_vram_abi.h"
+#include "nvrm-dp-link.h"
 #include "nv_iop_pixel.h"
 
 #define FBLOG(...) ((void)0)
@@ -161,13 +163,14 @@ struct FB {
                         unsigned rotation, bool hdr, bool justTest) {
         assert(id & 0x80);
         assert(!rotation && hdr && justTest && w == fBootW && h == fBootH);
-        assert(mode.clock <= 576000000 && management.depth == 1);
+        assert(mode.clock <= nvrmDpHdrPixelClock(fDpUhbrPayload) && management.depth == 1);
         ++validations;
         return allowHdrLink ? kIOReturnSuccess : kIOReturnUnsupported;
     }
     bool setScanout30(bool, int *), promoteScanout();
     void demoteScanout(), close(), restorePromotion();
     IOReturn copyScanout(const NVRMScanoutCopy &);
+    unsigned long long fDpUhbrPayload = 0;
     unsigned addHdrRefreshModes(unsigned, unsigned);
 };
 METHODS
@@ -243,6 +246,27 @@ int main() {
     head.fHdrEnabled = false;
     gDpy[0] = {0x400, false};
     assert(head.addHdrRefreshModes(0, 2) == 2 && head.validations == 2);
+    head.fHdrEnabled = true;
+    head.fBootW = 3840;
+    head.fBootH = 2160;
+    head.fDT[0] = sd;
+    head.fDT[0].horizontalActive = head.fBootW;
+    head.fDT[0].verticalActive = head.fBootH;
+    head.fDT[0].pixelClock = 2291120000ull;
+    assert(nvrmUhbrPayloadBps(0, 2000) == 0 && nvrmUhbrPayloadBps(4, 810) == 0);
+    assert(nvrmUhbrPayloadBps(4, 2000) == 77360000000ull);
+    for (const auto payload : {0ull, nvrmUhbrPayloadBps(4, 1000), nvrmUhbrPayloadBps(4, 1350),
+                               nvrmUhbrPayloadBps(2, 2000)}) {
+        head.fDpUhbrPayload = payload;
+        assert(head.addHdrRefreshModes(0, 1) == 1 && head.validations == 2);
+    }
+    head.fDpUhbrPayload = nvrmUhbrPayloadBps(4, 2000);
+    head.allowHdrLink = false;
+    assert(head.addHdrRefreshModes(0, 1) == 1 && head.validations == 3);
+    head.allowHdrLink = true;
+    assert(head.addHdrRefreshModes(1, 1) == 2 && head.validations == 4);
+    assert(head.fDT[1].detailedTimingModeID == 0x20080u);
+    assert(head.fDT[1].pixelClock == 2291120000ull && head.fDT[1].dynamicRange == kIODynamicRangeHDR10);
     puts("PASS: console format, stale copies, latch and HDR timing validation");
 }
 '''
@@ -254,7 +278,7 @@ def run(decision_text, implementations=methods):
         path = Path(scratch)
         (path / 'test.cpp').write_text(source)
         subprocess.run(['clang++', '-std=c++17', '-Wall', '-Werror', '-fsanitize=address,undefined',
-                        '-I', str(root / 'kexts/NVRMFB'), '-I', str(root / 'kexts/NVRM/accel'),
+                        '-I', str(root / 'kexts/NVRMFB'), '-I', str(root / 'kexts/NVRMFB/fb'), '-I', str(root / 'kexts/NVRM/accel'),
                         str(path / 'test.cpp'), '-o', str(path / 'test')], check=True)
         return subprocess.run([str(path / 'test')], capture_output=True, text=True)
 

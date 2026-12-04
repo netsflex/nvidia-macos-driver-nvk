@@ -36,6 +36,7 @@ fixture = r'''
 #include <string>
 #include <vector>
 #include "nvrm-dvi-modes.h"
+#include "nvrm-dp-link.h"
 #include "nvrm-fb-safety.h"
 #define detailedTimingModeID __reservedA[0]
 #define FBLOG(...) ((void)0)
@@ -82,6 +83,9 @@ struct NVRMNVDAFramebuffer {
     NvKmsKapiDevice *fDev=reinterpret_cast<NvKmsKapiDevice *>(1);
     NvKmsKapiDisplay fDisplay=0x100;NvKmsKapiConnector fConnector=1;
     NvKmsKapiDisplayMode fMode={},fKmsMode={};
+    NvU64 fDpUhbrPayload=0;
+    bool refreshDpLink(){return false;}
+    void publishTimingCaps(){}
     bool fHaveKmsMode=false,fDviModeValidation=false,fKmsModesLogged=false;
     unsigned fIndex=0,fEdidHits=0,fBootW=1920,fBootH=1080,fPitchAlign=256;
     unsigned fRasterMaxW=7680,fScalerMaxH=4320;
@@ -187,6 +191,16 @@ int main(){
     NVRMNVDAFramebuffer valid;valid.fKms=&kms;valid.fMode=original;queries=0;
     valid.validateInitialDviMode();assert(valid.fDviModeValidation&&!queries&&!valid.fHaveKmsMode);
     assert(valid.properties.at("NVRMDviModeFallbackApplied")==0);
+    // Use the production native-timing path on the 4K240 timing that triggered the DSC hint.
+    auto fast4k=makeMode(3840,2160,240000,2291120000u);
+    modes={{fast4k,true,true}};
+    for (const auto payload: {0ull,nvrmUhbrPayloadBps(4,1350),nvrmUhbrPayloadBps(4,2000)}) {
+        NVRMNVDAFramebuffer fb;
+        fb.fKms=&kms; fb.fBootW=3840; fb.fBootH=2160; fb.fDpUhbrPayload=payload;
+        assert(fb.addKmsRefreshModes(0)>=1);
+        assert(fb.fDT[0].pixelClock==2291120000u);
+        assert(fb.fDT[0].dscCompressedBitsPerPixel==(payload==77360000000ull?0:257));
+    }
     kms.validateDisplayMode=nullptr;
     assert(!nvrmDviSelectSameRasterMode(&kms,dev,0x100,&original,&replacement,&index));
     puts("PASS: ITY timing replay; exact raster and both validations; valid-mode retention; nearest refresh; failure/bounds/null guards; 1440p/4K/ultrawide; production DVI-only startup, EDID matching and refresh publication; HDMI/DP/LVDS/analog unchanged");

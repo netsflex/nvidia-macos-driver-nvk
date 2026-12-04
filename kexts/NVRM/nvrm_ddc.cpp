@@ -103,9 +103,34 @@ extern "C" int nvrm_ddc_transfer(struct NVRMDdcRequest *r)
     return r->status == 0 ? 0 : -1;
 }
 
+#include "ctrl/ctrl0073/ctrl0073dp.h"
+extern "C" int nvrm_dp_link(NVRMDpLinkRequest *request)
+{
+    if (!request) return -1;
+    request->lanes = request->uhbrRate = request->legacyRate = 0;
+    nv_state_t *nv = nv_xnu_gpu_state();
+    if (!nv || nv->gpu_id != request->gpuId || !nv->rmapi.hClient || !nv->rmapi.hDisp) return -1;
+
+    NV0073_CTRL_DP_GET_LINK_CONFIG_PARAMS config = {};
+    config.displayId = request->displayId;
+    nvidia_kernel_rmapi_ops_t ops = {};
+    ops.op = NV04_CONTROL;
+    ops.params.control.hClient = nv->rmapi.hClient;
+    ops.params.control.hObject = nv->rmapi.hDisp;
+    ops.params.control.cmd = NV0073_CTRL_CMD_DP_GET_LINK_CONFIG;
+    ops.params.control.params = (NvP64)(NvUPtr)&config;
+    ops.params.control.paramsSize = sizeof config;
+    rm_kernel_rmapi_op(NULL, &ops);
+    if (ops.params.control.status != NV_OK) return -1;
+
+    request->lanes = config.laneCount;
+    request->uhbrRate = config.dp2LinkBW;
+    request->legacyRate = config.linkBW;
+    return 0;
+}
+
 // One native DPCD read or write on the display's AUX channel (NV0073_CTRL_CMD_DP_AUXCH_CTRL, public control interface).
 // Only the eDP panel-control range is reachable: DPCD 0x700 to 0x7ff, where the backlight registers are.
-#include "ctrl/ctrl0073/ctrl0073dp.h"
 static int nvrm_dpaux_transfer(struct NVRMDpAuxRequest *r)
 {
     if (!r) return -1;

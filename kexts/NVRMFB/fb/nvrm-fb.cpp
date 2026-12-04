@@ -44,6 +44,7 @@ static inline thread_call_t nvrmfbCall(thread_call_func_t fn, thread_call_param_
 }
 #include "nvrm-hud.h"
 #include "nvrm-fb-safety.h"
+#include "nvrm-dp-link.h"
 #include "nvrmfb_scanout_reserve.h"
 #include "nvrm-rotation.h"
 #include "../../NVRM/nvrm_display_identity.h"
@@ -583,6 +584,11 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     IOReturn switchMode(IODisplayModeID id, const struct NvKmsKapiDisplayMode &m, NvU32 w, NvU32 h,
                         UInt32 transform, bool hdr = false, bool testOnly = false, IOIndex depth = 0);
     void publishTimingCaps();
+    bool refreshDpLink();
+    void resetDpLink();
+    NvU64 fDpUhbrPayload = 0; // Highest trained UHBR payload observed for this connection.
+    unsigned fDpRateMbps = 0, fDpLanes = 0;
+    bool fDp21Enabled = false;
     unsigned fLastOk = 0; int fFlipResult = -99;
     unsigned fParkedCount = 0;
     struct NvKmsKapiMemory *fCurMem = nullptr; struct NvKmsKapiSurface *fCurSurf = nullptr;
@@ -1545,6 +1551,7 @@ bool NVRMNVDAFramebuffer::kapiInit()
         if (consoleSilenced && !consolePaused && getPlatform()) getPlatform()->setConsoleInfo(0, kPEEnableScreen);
         return false;
     }
+    refreshDpLink();
     publishTimingCaps();
     publishStartupTiming();
     struct NvKmsKapiCreateSurfaceParams sp = {};
@@ -1977,6 +1984,7 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
                     if (!fb->fDpyLost) {
                         FBLOG("hot-plug: display 0x%x went away (fb %u)", handles[i], fb->fIndex);
                         fb->fDpyLost = true;
+                        fb->resetDpLink();
                         fb->invalidateDdc();
                         fb->fEdidSize = 0;
                         fb->clearDisplayAudioProperties();
@@ -1992,7 +2000,10 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
                         fb->fBlackLutDeadline = 0;
                         clock_interval_to_deadline(15000, kMillisecondScale, &fb->fBlackLutDeadline);
                     }
-                    if (swapped) fb->fEdidSwapped = true;
+                    if (swapped) {
+                        fb->fEdidSwapped = true;
+                        fb->resetDpLink();
+                    }
                     if (nrelight < sizeof relight / sizeof relight[0]) {
                         fb->retain(); relight[nrelight++] = fb;
                     }
@@ -2027,6 +2038,7 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
             FBLOG("hot-plug: known display 0x%x omitted from NVKMS list and confirmed disconnected (fb %u)",
                   gDpy[k].handle, fb->fIndex);
             fb->fDpyLost = true;
+            fb->resetDpLink();
             fb->invalidateDdc();
             fb->fEdidSize = 0;
             fb->clearDisplayAudioProperties();
@@ -3237,7 +3249,8 @@ bool NVRMNVDAFramebuffer::start(IOService *provider)
     fKms = (struct NvKmsKapiFunctionsTable *)displayPtrs.kapi;
     fGpuId = (NvU32)propU64(provider, "gpu-id");
     fIndex = (unsigned)propU64(provider, "fb-index");
-    UInt32 hdrArg = 0, tenBitArg = 0;
+    UInt32 hdrArg = 0, tenBitArg = 0, dp21Arg = 0;
+    fDp21Enabled = PE_parse_boot_argn("nvfbdp21", &dp21Arg, sizeof dp21Arg) && dp21Arg == 1;
     fHdrEnabled = PE_parse_boot_argn("nvfbhdr", &hdrArg, sizeof hdrArg) && hdrArg == 1;
     fTenBitEnabled = PE_parse_boot_argn("nvfb10bit", &tenBitArg, sizeof tenBitArg) && tenBitArg == 1;
     UInt32 preference = 0;
@@ -3880,9 +3893,60 @@ void NVRMNVDAFramebuffer::computeScanoutCaps(NvU32 pitchAlign)
 // HiDPI desktops on top of them itself). The timings are NVKMS's exactly, so setDisplayMode commits a mode NVKMS itself validated.
 // IDs are 0x10000 | NVKMS mode index << 8 | copy (0 = unscaled): below Apple's reserved 0x80000000 range and stable
 // across repeated setDetailedTimings calls for the same display.
+bool NVRMNVDAFramebuffer::refreshDpLink()
+{
+    if (!fDp21Enabled) return false;
+    NVRMDpLinkRequest link = {};
+    if (!fDpyLost && !fHeadSlept && fDisplay && fIndex < (unsigned)gNDpy &&
+        !gDpy[fIndex].mst && gDpy[fIndex].hdaConnectorType == 0x400) {
+        IOService *rm = getProvider();
+        while (rm && strcmp(rm->getMetaClass()->getClassName(), "NVRM") != 0) rm = rm->getProvider();
+        const OSSymbol *fn = OSSymbol::withCString(NVRM_DP_LINK_FN);
+        if (rm && fn) {
+            link.gpuId = fGpuId;
+            link.displayId = (unsigned)fDisplay;
+            if (rm->callPlatformFunction(fn, false, &link, nullptr, nullptr, nullptr) != kIOReturnSuccess)
+                link = {};
+        }
+        OSSafeReleaseNULL(fn);
+    }
+    const NvU64 payload = nvrmUhbrPayloadBps(link.lanes, link.uhbrRate);
+    // Link training follows the selected mode. A lower-rate mode or an
+    // unavailable reading must not shrink the mode list of this connection.
+    const bool grew = payload > fDpUhbrPayload;
+    if (grew) fDpUhbrPayload = payload;
+    // NVIDIA's legacy rate code is in multiples of 270 Mb/s per lane.
+    const unsigned rateMbps = link.uhbrRate ? link.uhbrRate * 10 : link.legacyRate * 270;
+    if (rateMbps != fDpRateMbps || link.lanes != fDpLanes) {
+        fDpRateMbps = rateMbps;
+        fDpLanes = link.lanes;
+        if (rateMbps && link.lanes) {
+            setProperty("NVRMDpLinkRateMbps", (unsigned long long)rateMbps, 32);
+            setProperty("NVRMDpLaneCount", (unsigned long long)link.lanes, 32);
+        } else {
+            removeProperty("NVRMDpLinkRateMbps");
+            removeProperty("NVRMDpLaneCount");
+        }
+        FBLOG("fb%u: DisplayPort %u Mb/s x%u, UHBR payload %llu b/s",
+              fIndex, rateMbps, link.lanes, (unsigned long long)payload);
+    }
+    return grew;
+}
+
+void NVRMNVDAFramebuffer::resetDpLink()
+{
+    if (!fDp21Enabled) return;
+    fDpUhbrPayload = 0;
+    fDpRateMbps = fDpLanes = 0;
+    removeProperty("NVRMDpLinkRateMbps");
+    removeProperty("NVRMDpLaneCount");
+    publishTimingCaps();
+}
+
 unsigned NVRMNVDAFramebuffer::addKmsRefreshModes(unsigned n)
 {
     if (!fKms || !fDev || !fDisplay) return n;
+    if (refreshDpLink()) publishTimingCaps();
     const unsigned cap = sizeof fDT / sizeof fDT[0], fromMac = n;
     // Publish a desktop timing for the boot raster too; the basic boot mode
     // alone is not a desktop-capable detailed timing.
@@ -3950,12 +4014,15 @@ unsigned NVRMNVDAFramebuffer::addKmsRefreshModes(unsigned n)
         b.verticalSyncPulseWidth = k.vSyncEnd - k.vSyncStart;
         b.horizontalSyncConfig = k.flags.hSyncPos ? 1 : 0; b.verticalSyncConfig = k.flags.vSyncPos ? 1 : 0;
         b.detailedTimingModeID = 0x10000u | (i << 8);
-        // NVKMS validated this mode, so above DP 1.4's uncompressed limit (HBR3 x4 = 25.92 Gbit/s payload) it drives it
-        // with DSC. Without DSC fields macOS judges the mode by its uncompressed bandwidth, declares the display offline and
-        // the panel goes black (issue #77, RTX 5080 4K@120: 7 offline / 35 virtual framebuffers -> 0 / 0 with these
-        // values). 257 = 16.06 bpp x16, what NVKMS itself picked there ("EVO-DSC bppX16 257 sliceCount 4"); the slices
-        // follow its count for 4K, two below; the reporter's slice height (the full frame) is kept.
-        if ((NvU64)k.pixelClockHz * 24 > 25920000000ull && !b.dscCompressedBitsPerPixel) {
+        // Preserve the legacy DSC hint when no UHBR configuration is known. The hint
+        // helps macOS keep high-clock modes visible and does not control the transmitter.
+        const NvU64 rgb8Bandwidth = (NvU64)k.pixelClockHz * 24;
+        if (fDpUhbrPayload && rgb8Bandwidth <= fDpUhbrPayload) {
+            // This native timing fits with RGB8. Do not inherit DSC from a different refresh rate.
+            b.dscCompressedBitsPerPixel = 0; b.dscSliceWidth = 0; b.dscSliceHeight = 0;
+        }
+        const NvU64 uncompressedBudget = fDpUhbrPayload ? fDpUhbrPayload : 25920000000ull;
+        if (rgb8Bandwidth > uncompressedBudget && !b.dscCompressedBitsPerPixel) {
             const UInt16 slices = k.hVisible >= 3840 ? 4 : 2;
             b.dscCompressedBitsPerPixel = 257;
             b.dscSliceWidth = (UInt16)((k.hVisible + slices - 1) / slices);
@@ -4043,14 +4110,17 @@ unsigned NVRMNVDAFramebuffer::addHdrRefreshModes(unsigned first, unsigned count)
         return count;
 
     const unsigned cap = sizeof fDT / sizeof fDT[0], end = count;
-    for (unsigned i = first; i < end && count < cap; i++) {
+    // A higher timing range can also move a native timing into the list supplied by macOS.
+    for (unsigned i = fDpUhbrPayload ? 0 : first; i < end && count < cap; i++) {
         const auto &sdr = fDT[i];
-        // Only native, uncompressed DisplayPort timings. The HBR2 ceiling
-        // bounds the candidates, and NVKMS checks the actual link and resources.
+        // Only native DisplayPort timings that fit uncompressed at RGB10.
+        // NVKMS still has to accept the candidate in a test modeset.
         if (sdr.horizontalScaled || sdr.verticalScaled || sdr.scalerFlags ||
             sdr.horizontalActive != fBootW || sdr.verticalActive != fBootH ||
-            sdr.dscCompressedBitsPerPixel || sdr.pixelClock > 576000000ull) continue;
-        const UInt32 id = sdr.detailedTimingModeID | 0x80u;
+            sdr.dynamicRange == kIODynamicRangeHDR10 || sdr.dscCompressedBitsPerPixel ||
+            sdr.pixelClock > nvrmDpHdrPixelClock(fDpUhbrPayload)) continue;
+        // Keep the driver namespace separate from mode IDs supplied by macOS.
+        const UInt32 id = i < first ? (0x20080u + (i << 8)) : (sdr.detailedTimingModeID | 0x80u);
         bool listed = false;
         for (unsigned j = 0; j < count && !listed; j++) {
             const auto &other = fDT[j];
@@ -4200,6 +4270,9 @@ IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsK
     setProperty("NVRMModeSwitches", (unsigned long long)fModeSwitches, 32);
     setProperty("NVRMRotation", (unsigned long long)transform, 32);
     publishStartupTiming();
+    // A modeset can retrain the DP link without changing the display.
+    // A connect interrupt here puts WindowServer back into mode selection.
+    if (refreshDpLink()) publishTimingCaps();
     return kIOReturnSuccess;
 }
 IOReturn NVRMNVDAFramebuffer::validateDetailedTiming(void *description, IOByteCount descripSize)
@@ -4371,6 +4444,8 @@ void NVRMNVDAFramebuffer::publishTimingCaps()
     IODisplayTimingRangeV1 r; nvu_zero(&r, sizeof r);
     r.minPixelClock = 25000000ull; r.maxPixelClock = 1200000000ull; r.maxPixelError = 0;
     if (grouped && fSurTiming.pixelClock > r.maxPixelClock) r.maxPixelClock = fSurTiming.pixelClock;
+    if (!grouped && fDpUhbrPayload && nvrmDpHdrPixelClock(fDpUhbrPayload) > r.maxPixelClock)
+        r.maxPixelClock = nvrmDpHdrPixelClock(fDpUhbrPayload);
     r.supportedSyncFlags = kIORangeSupportsSeparateSyncs |
         (!grouped && fVrrSupported && fVrrMinHz ? kIORangeSupportsVRR : 0);
     r.supportedSignalLevels = 0; r.supportedSignalConfigs = kIODigitalSignal;
@@ -4389,7 +4464,7 @@ void NVRMNVDAFramebuffer::publishTimingCaps()
     r.minVerticalSyncOffsetClocks = 0;  r.maxVerticalSyncOffsetClocks = 8192;
     r.minVerticalPulseWidthClocks = 1;  r.maxVerticalPulseWidthClocks = 8192;
     r.maxNumLinks = 1; r.minLink0PixelClock = 25000; r.maxLink0PixelClock = 1200000;
-    if (grouped) r.maxLink0PixelClock = (UInt32)(r.maxPixelClock / 1000);
+    if (grouped || fDpUhbrPayload) r.maxLink0PixelClock = (UInt32)(r.maxPixelClock / 1000);
     r.supportedPixelEncoding = kIORangePixelEncodingRGB444; r.supportedBitsPerColorComponent = kIORangeBitsPerColorComponent8;
     r.supportedColorimetryModes = kIORangeColorimetryNativeRGB | kIORangeColorimetrysRGB;
     r.supportedDynamicRangeModes = kIORangeDynamicRangeSDR;
@@ -4401,8 +4476,8 @@ void NVRMNVDAFramebuffer::publishTimingCaps()
         r.supportedBitsPerColorComponent |= kIORangeBitsPerColorComponent10;
     OSData *g = OSData::withBytes(&r, sizeof r);
     if (g) { setProperty(kIOFBTimingRangeKey, g); g->release(); }
-    FBLOG("fbmodes: published IOFBScalerInfo (features %#x, max %ux%u) + IOFBTimingRange (25 MHz..1.2 GHz, 23..500 Hz)",
-          (unsigned)si.scalerFeatures, si.maxHorizontalPixels, si.maxVerticalPixels);
+    FBLOG("fbmodes: published IOFBScalerInfo (features %#x, max %ux%u) + IOFBTimingRange (25..%u MHz, 23..500 Hz)",
+          (unsigned)si.scalerFeatures, si.maxHorizontalPixels, si.maxVerticalPixels, (unsigned)(r.maxPixelClock / 1000000));
 }
 IOReturn NVRMNVDAFramebuffer::getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info)
 {
